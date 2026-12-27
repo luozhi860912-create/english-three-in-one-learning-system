@@ -44,3 +44,8 @@ Start the Windows service, connect and authorize the Android device over USB, th
 ## Privacy and licensing
 
 Do not commit local `config.json`, databases, backups, model files, credentials, or exported progress. Review the asset licenses before adding any external data. Third-party Android notices and licenses included with the source are under `android/app/src/main/assets/licenses/`. This project does not yet declare a project-wide reuse license; public visibility alone does not grant permission to redistribute the code.
+
+
+## V5.2 离线预生成音频
+
+Windows 可为文章任务和词库任务建立可续跑的本地 WAV 生成队列；任务、内容哈希和校验信息保存在本机数据目录。USB 同步脚本通过 ADB 转发把已准备音频增量写入 Android 私有 learning-audio 目录，播放器使用前台媒体服务与现有音频焦点/通知控制连续播放。词库、文章、记忆数据库和音频库不随源码提交。

@@ -16,6 +16,9 @@ DB=DATA/"learning.sqlite3"; PORT=int(CONFIG.get("port",8790))
 SOURCE=Path(CONFIG.get("word_database","")); MANIFEST=Path(CONFIG.get("fish_manifest",""))
 FISH_ROOT=Path(CONFIG.get("fish_source_root",""))
 LEARNING_ROOT=learning_root(CONFIG.get("learning_root"))
+LEARNING_AUDIO_ROOT=ROOT.parent/"learning-audio"
+LEARNING_AUDIO_ID=re.compile(r"q-[0-9a-f]{28}\Z")
+LEARNING_AUDIO_SHA=re.compile(r"[0-9a-f]{64}\Z")
 APK=Path(CONFIG.get("apk_path",""))
 LOCK=threading.RLock(); MLOCK=threading.Lock(); _manifest=None
 try: SHANGHAI=ZoneInfo("Asia/Shanghai")
@@ -32,6 +35,52 @@ def local():
 def ro():
     if not SOURCE.is_file(): raise FileNotFoundError(f"词库数据库未找到：{SOURCE}")
     c=sqlite3.connect(SOURCE.resolve().as_uri()+"?mode=ro",uri=True,timeout=30); c.row_factory=sqlite3.Row; return c
+
+def learning_audio_object(sha):
+    if not LEARNING_AUDIO_SHA.fullmatch(str(sha)):raise ValueError("离线音频 SHA-256 不正确")
+    return LEARNING_AUDIO_ROOT/"audio"/(str(sha)+".wav")
+
+def learning_audio_queue(queue_id):
+    if not LEARNING_AUDIO_ID.fullmatch(str(queue_id)):raise ValueError("离线播放队列 ID 不正确")
+    return LEARNING_AUDIO_ROOT/"queues"/str(queue_id)/"queue.json"
+
+def learning_audio_object_valid(sha,size=None):
+    path=learning_audio_object(sha)
+    if path.is_symlink() or not path.is_file():return False
+    if size is not None and path.stat().st_size!=int(size):return False
+    digest=hashlib.sha256()
+    try:
+        with path.open("rb") as stream:
+            while True:
+                block=stream.read(1024*1024)
+                if not block:break
+                digest.update(block)
+        return digest.hexdigest()==sha
+    except OSError:return False
+
+def learning_audio_object_present(sha,size=None):
+    try:
+        path=learning_audio_object(sha)
+        if path.is_symlink() or not path.is_file() or (size is not None and path.stat().st_size!=int(size)):return False
+        with path.open("rb") as stream:head=stream.read(12)
+        return len(head)==12 and head[:4]==b"RIFF" and head[8:12]==b"WAVE"
+    except (OSError,ValueError,TypeError):return False
+
+def learning_audio_queues(task_id=""):
+    root=LEARNING_AUDIO_ROOT/"queues"; result=[]
+    if not root.is_dir():return result
+    for path in root.glob("q-*/queue.json"):
+        try:
+            if path.is_symlink():continue
+            item=json.loads(path.read_text(encoding="utf-8"));queue_id=str(item.get("queue_id") or "")
+            if not LEARNING_AUDIO_ID.fullmatch(queue_id) or item.get("ready") is not True:continue
+            if task_id and str(item.get("task_id"))!=task_id:continue
+            items=item.get("items")
+            if not isinstance(items,list) or not items or len(items)>20000:continue
+            ready=all(learning_audio_object_present(str(x.get("audio_sha256") or ""),int(x.get("bytes",0) or 0)) for x in items)
+            result.append({"queue_id":queue_id,"task_kind":item.get("task_kind"),"task_id":item.get("task_id"),"title":item.get("title"),"item_count":len(items),"total_bytes":int(item.get("total_bytes",0) or 0),"ready":ready})
+        except (OSError,ValueError,TypeError):continue
+    return sorted(result,key=lambda x:x.get("title") or "")
 
 def init():
     with LOCK,local() as c:
@@ -716,6 +765,14 @@ class Handler(BaseHTTPRequestHandler):
             if p=="/api/words":self.sendj(words({k:v[0] for k,v in q.items()}));return
             if p=="/api/learning-assets":
                 self.sendj({"root":str(LEARNING_ROOT),"items":list_packages(LEARNING_ROOT,"ready",ready_only=True)});return
+            if p=="/api/offline-audio/queues":
+                self.sendj({"queues":learning_audio_queues(q.get("task_id",[""])[0])});return
+            if p=="/api/offline-audio/has":
+                sha=q.get("sha256",[""])[0];self.sendj({"sha256":sha,"present":learning_audio_object_present(sha)});return
+            if p.startswith("/api/offline-audio/queue/"):
+                path=learning_audio_queue(p.rsplit("/",1)[-1])
+                if path.is_symlink() or not path.is_file():raise KeyError("离线播放队列不存在")
+                self.sendj(json.loads(path.read_text(encoding="utf-8")));return
             if p=="/api/word":
                 k=norm(q.get("q",[""])[0]);self.sendj({"word_key":k,**dictionary([k]).get(k,{}),**states_for([k]).get(k,{})});return
             if p=="/api/articles":
@@ -798,6 +855,17 @@ class Handler(BaseHTTPRequestHandler):
             if p=="/api/tts":
                 d=self.jbody();audio=synthesize_windows_speech(d.get("text",""),d.get("lang","en"),d.get("rate",1))
                 self.send_response(200);self.send_header("Content-Type","audio/wav");self.send_header("Content-Length",str(len(audio)));self.send_header("Cache-Control","no-store");self.end_headers();self.wfile.write(audio);return
+            if p=="/api/offline-audio/queue-import":
+                queue=self.jbody();queue_id=str(queue.get("queue_id") or "");path=learning_audio_queue(queue_id);items=queue.get("items")
+                if queue.get("schema_version")!=1 or queue.get("ready") is not True or not isinstance(items,list) or not items or len(items)>20000:raise ValueError("离线音频清单格式不正确")
+                for item in items:
+                    sha=str(item.get("audio_sha256") or "");size=int(item.get("bytes",0) or 0)
+                    if item.get("language") not in ("en","zh") or size<44 or not learning_audio_object_valid(sha,size):raise ValueError("清单引用了缺失或无效的 WAV 音频")
+                    item["relative_path"]="audio/"+sha+".wav"
+                queue["item_count"]=len(items);queue["total_bytes"]=sum(int(item["bytes"]) for item in items)
+                path.parent.mkdir(parents=True,exist_ok=True);temporary=path.with_suffix(".part")
+                temporary.write_text(json.dumps(queue,ensure_ascii=False,indent=2),encoding="utf-8");temporary.replace(path)
+                self.sendj({"ok":True,"queue_id":queue_id,"item_count":len(items),"total_bytes":queue["total_bytes"]});return
             if p=="/api/word-lookup":
                 raw=self.jbody().get("words",[])
                 if not isinstance(raw,list):raise ValueError("词形列表格式不正确")
@@ -859,6 +927,19 @@ class Handler(BaseHTTPRequestHandler):
         except KeyError as e:self.sendj({"error":str(e)},404)
         except (ValueError,json.JSONDecodeError) as e:self.sendj({"error":str(e)},400)
         except Exception as e:self.sendj({"error":str(e)},500)
+
+    def do_PUT(self):
+        p=urlparse(self.path).path
+        try:
+            if not p.startswith("/api/offline-audio/object/"):self.send_error(404);return
+            sha=p.rsplit("/",1)[-1];target=learning_audio_object(sha);size=int(self.headers.get("Content-Length","0"))
+            if size<44 or size>100*1024*1024:raise ValueError("WAV 文件大小不在允许范围内")
+            raw=self.rfile.read(size)
+            if len(raw)!=size or hashlib.sha256(raw).hexdigest()!=sha or not raw.startswith(b"RIFF") or raw[8:12]!=b"WAVE":raise ValueError("WAV 内容或 SHA-256 校验失败")
+            target.parent.mkdir(parents=True,exist_ok=True);temporary=target.with_suffix(".part");temporary.write_bytes(raw);temporary.replace(target)
+            self.sendj({"ok":True,"sha256":sha,"bytes":size})
+        except ValueError as error:self.sendj({"error":str(error)},400)
+        except Exception as error:self.sendj({"error":str(error)},500)
 
 def main():
     init(); srv=ThreadingHTTPServer(("127.0.0.1",PORT),Handler)

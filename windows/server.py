@@ -8,6 +8,7 @@ from io import BytesIO
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 from learning_asset_protocol import learning_root, list_packages, load_manifest, package_path, sha256_file
+from offline_audio import OfflineAudioManager
 
 ROOT=Path(__file__).resolve().parent
 CONFIG=json.loads((ROOT/"config.json").read_text(encoding="utf-8"))
@@ -539,6 +540,52 @@ def synthesize_windows_speech(text,lang,rate):
         try:output.unlink(missing_ok=True)
         except OSError:pass
 
+AUDIO_MANAGER=OfflineAudioManager(DATA/"offline_audio",synthesize_windows_speech)
+
+def build_offline_audio_items(payload):
+    if not isinstance(payload,dict):raise ValueError("离线音频请求格式不正确")
+    task_kind=str(payload.get("task_kind") or "")
+    task_id=str(payload.get("task_id") or "").strip()
+    if not task_id:raise ValueError("请先选择一个文章或词库任务")
+    items=[]
+    if task_kind=="article":
+        pack=get_pack(task_id); selected=str(payload.get("article_id") or "")
+        articles=[a for a in pack["articles"] if not selected or a["id"]==selected]
+        if selected and not articles:raise KeyError("所选文章不属于这个任务")
+        for article in articles:
+            for index,unit in enumerate(article["units"]):
+                unit_id=str(unit.get("unit_id") or f"u{index+1:06d}")
+                for language,text,kind in (("zh",unit.get("zh"),"sentence_zh"),("en",unit.get("en"),"sentence_en")):
+                    value=str(text or "").strip()
+                    if value:items.append({"item_id":f"{article['id']}:{unit_id}:{language}","unit_id":unit_id,"article_id":article["id"],"type":kind,"language":language,"text":value,"rate":payload.get("zh_rate" if language=="zh" else "en_rate",1.0)})
+    elif task_kind=="vocabulary":
+        task=get_vocabulary_task(task_id); limit=max(1,min(5000,int(payload.get("limit",100))))
+        dimension="S" if str(payload.get("dimension") or "L").upper()=="S" else "L"
+        level=str(payload.get("level") or "all")
+        if level not in {"all","0","1","2","3","4"}:raise ValueError("词库等级筛选不正确")
+        page=0; selected_words=[]
+        while len(selected_words)<limit:
+            result=words({"catalog":task["catalog_key"],"dim":dimension,"level":"all","sort":"source","page":page,"limit":100})
+            batch=result["items"]
+            if not batch:break
+            for entry in batch:
+                current=int(entry.get(dimension.lower()+"_level",0) or 0)
+                if level=="all" and current==1:continue
+                if level!="all" and current!=int(level):continue
+                selected_words.append(entry)
+                if len(selected_words)>=limit:break
+            page+=1
+            if not result.get("has_more"):break
+        for index,entry in enumerate(selected_words):
+            word=str(entry.get("word") or "").strip(); meaning=str(entry.get("meaning") or "").strip()
+            key=str(entry.get("entry_key") or word)
+            if word:items.append({"item_id":f"{key}:word","word_key":norm(word),"type":"word_en","language":"en","text":word,"rate":payload.get("en_rate",1.0)})
+            if meaning:items.append({"item_id":f"{key}:meaning","word_key":norm(word),"type":"word_zh","language":"zh","text":meaning,"rate":payload.get("zh_rate",1.0)})
+    else:raise ValueError("task_kind 只能是 article 或 vocabulary")
+    if not items:raise ValueError("当前筛选没有可以预生成的语音")
+    if len(items)>20_000:raise ValueError("本次生成项目超过 20,000 条；请分文章或缩小词库数量")
+    return items
+
 def export_data():
     with LOCK,local() as c:
         packs=[dict(r) for r in c.execute("SELECT * FROM study_packs ORDER BY created_at,pack_id")]
@@ -753,6 +800,18 @@ class Handler(BaseHTTPRequestHandler):
             if p=="/api/stats":self.sendj(stats());return
             if p=="/api/export":self.sendj(export_data());return
             if p=="/api/tts/status":self.sendj({"windows_fallback":bool(shutil.which("powershell.exe") and (ROOT/"windows_tts.ps1").is_file())});return
+            if p=="/api/offline-audio/queues":self.sendj({"queues":AUDIO_MANAGER.list_queues(q.get("task_id",[""])[0])});return
+            if p=="/api/offline-audio/jobs":self.sendj({"jobs":AUDIO_MANAGER.list_jobs(q.get("task_id",[""])[0])});return
+            if p.startswith("/api/offline-audio/jobs/"):
+                self.sendj(AUDIO_MANAGER.get_job(p.rsplit("/",1)[-1]));return
+            if p.startswith("/api/offline-audio/queue/"):
+                self.sendj(AUDIO_MANAGER.load_queue(p.rsplit("/",1)[-1]));return
+            if p.startswith("/api/offline-audio/object/"):
+                sha=p.rsplit("/",1)[-1];path=AUDIO_MANAGER._object_path(sha)
+                if not AUDIO_MANAGER._valid_object(sha):raise KeyError("离线音频文件不存在或校验失败")
+                size=path.stat().st_size;self.send_response(200);self.send_header("Content-Type","audio/wav");self.send_header("Content-Length",str(size));self.send_header("Cache-Control","no-store");self.end_headers()
+                with path.open("rb") as stream:shutil.copyfileobj(stream,self.wfile,1024*1024)
+                return
             if p=="/api/history":
                 k=norm(q.get("word",[""])[0])
                 with LOCK,local() as c: ev=[dict(x) for x in c.execute("SELECT * FROM review_events WHERE word_key=? ORDER BY created_at DESC LIMIT 20",(k,))]
@@ -773,6 +832,14 @@ class Handler(BaseHTTPRequestHandler):
             if p=="/api/tts":
                 d=self.jbody();audio=synthesize_windows_speech(d.get("text",""),d.get("lang","en"),d.get("rate",1))
                 self.send_response(200);self.send_header("Content-Type","audio/wav");self.send_header("Content-Length",str(len(audio)));self.send_header("Cache-Control","no-store");self.end_headers();self.wfile.write(audio);return
+            if p=="/api/offline-audio/prepare":
+                d=self.jbody();items=build_offline_audio_items(d)
+                result=AUDIO_MANAGER.prepare({"task_kind":d.get("task_kind"),"task_id":d.get("task_id"),"article_id":d.get("article_id",""),"revision":d.get("revision","1"),"title":d.get("title","")},items)
+                self.sendj(result,202);return
+            if p.startswith("/api/offline-audio/job/") and p.endswith("/cancel"):
+                self.sendj(AUDIO_MANAGER.cancel(p.strip("/").split("/")[-2]));return
+            if p.startswith("/api/offline-audio/job/") and p.endswith("/retry"):
+                self.sendj(AUDIO_MANAGER.retry(p.strip("/").split("/")[-2]));return
             if p=="/api/word-lookup":
                 raw=self.jbody().get("words",[])
                 if not isinstance(raw,list):raise ValueError("词形列表格式不正确")
@@ -836,7 +903,7 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:self.sendj({"error":str(e)},500)
 
 def main():
-    init(); srv=ThreadingHTTPServer(("127.0.0.1",PORT),Handler)
+    init();AUDIO_MANAGER.recover();srv=ThreadingHTTPServer(("127.0.0.1",PORT),Handler)
     print(f"英语三合一学习系统已启动：http://127.0.0.1:{PORT}")
     print("仅监听本机；按 Ctrl+C 停止。")
     try:srv.serve_forever()

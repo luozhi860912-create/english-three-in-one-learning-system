@@ -35,6 +35,7 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.text.Normalizer;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -60,7 +61,7 @@ import java.util.concurrent.atomic.AtomicLong;
 
 public final class ReaderService extends Service {
     private static final String TAG="FishTTSReaderService";
-    static final String PLAY="play", PREFETCH="prefetch", RETAIN="retain", PAUSE="pause", RESUME="resume", SEEK="seek", SPEED="speed", SET_PREFS="set_prefs", STOP="stop", QUERY="query";
+    static final String PLAY="play", PREFETCH="prefetch", RETAIN="retain", PAUSE="pause", RESUME="resume", SEEK="seek", SPEED="speed", SET_PREFS="set_prefs", STOP="stop", QUERY="query", START_LOCAL_QUEUE="start_local_queue";
     private static final String CHANNEL="fishtts_playback";
     private static final String FISH_MODEL="s2.1-pro-free";
     private static final String VOICE_REFERENCE="5052ca88eb5149a7a120846a13c8172a";
@@ -136,6 +137,10 @@ public final class ReaderService extends Service {
     private AudioAttributes playbackAudioAttributes;
     private AudioFocusRequest audioFocusRequest;
     private boolean hasAudioFocus=false, pausedByAudioFocus=false;
+    private static final class PreparedAudioItem { final File file; final String language; final String sha256; PreparedAudioItem(File f,String l,String s){file=f;language=l;sha256=s;} }
+    private List<PreparedAudioItem> localAudioItems=java.util.Collections.emptyList();
+    private String localAudioQueueId="",localAudioQueueTitle="";
+    private int localAudioIndex=0;
 
     private final Runnable ticker=new Runnable(){ @Override public void run(){
         if(player!=null && player.isPlaying()) { int pos=player.getCurrentPosition(); int dur=player.getDuration(); if(SystemClock.elapsedRealtime()-lastProgressWrite>=5000)persist(pos); emit("playing",pos,dur,null); handler.postDelayed(this,1000); }
@@ -324,9 +329,10 @@ public final class ReaderService extends Service {
     }
 
     @Override public int onStartCommand(Intent intent,int flags,int startId){
-        if(intent==null){return restoreBackgroundSession(startId)?START_STICKY:START_NOT_STICKY;}
+        if(intent==null){if(restoreLocalQueueSession(startId))return START_STICKY;return restoreBackgroundSession(startId)?START_STICKY:START_NOT_STICKY;}
         String action=intent.getAction();
         if(PLAY.equals(action))begin(intent);
+        else if(START_LOCAL_QUEUE.equals(action))beginLocalQueue(intent);
         else if(PREFETCH.equals(action))beginPrefetch(intent);
         else if(SET_PREFS.equals(action)){updatePlaybackPreferences(intent.getStringExtra("playbackPreferences"));if(player==null&&!playRequested&&!hasPendingJobs())stopSelf(startId);}
         else if(RETAIN.equals(action)){retainAudioWindow(intent.getStringExtra("book"),intent.getIntExtra("center",-1));if(player==null&&!playRequested&&!hasPendingJobs())stopSelf(startId);}
@@ -338,6 +344,74 @@ public final class ReaderService extends Service {
         else if(QUERY.equals(action)){emit(player==null?"idle":paused?"paused":"playing",safePosition(),safeDuration(),null);if(player==null&&!hasCachedWork())stopSelf();else reportPrefetchProgress();}
         return START_STICKY;
     }
+
+    private boolean restoreLocalQueueSession(int startId){
+        android.content.SharedPreferences prefs=getSharedPreferences("reader_state",MODE_PRIVATE);
+        if(!prefs.getBoolean("learning_audio_active",false))return false;
+        Intent intent=new Intent(this,ReaderService.class).setAction(START_LOCAL_QUEUE)
+                .putExtra("queueId",prefs.getString("learning_audio_queue_id",""))
+                .putExtra("index",prefs.getInt("learning_audio_index",0))
+                .putExtra("restorePaused",!prefs.getBoolean("learning_audio_should_play",true));
+        try{startForeground(NOTIFICATION,notification("正在恢复本机离线学习音频"));beginLocalQueue(intent);return true;}
+        catch(Exception error){Log.e(TAG,"Could not restore persistent learning audio queue",error);prefs.edit().putBoolean("learning_audio_active",false).apply();stopForeground(STOP_FOREGROUND_REMOVE);stopSelf(startId);return false;}
+    }
+
+    private boolean isLocalAudioQueue(){return localAudioItems!=null&&!localAudioItems.isEmpty()&&!localAudioQueueId.isEmpty();}
+
+    private void beginLocalQueue(Intent intent){
+        try{
+            getSharedPreferences("reader_state",MODE_PRIVATE).edit().putBoolean("background_session_active",false).apply();
+            String queueId=intent.getStringExtra("queueId");
+            if(queueId==null||!queueId.matches("q-[0-9a-f]{28}"))throw new java.io.IOException("本机离线队列 ID 不正确");
+            File root=new File(getFilesDir(),"learning-audio").getCanonicalFile();
+            File manifest=new File(new File(new File(root,"queues"),queueId),"queue.json").getCanonicalFile();
+            if(!manifest.toPath().startsWith(root.toPath())||!manifest.isFile())throw new java.io.IOException("本机离线队列清单不存在");
+            JSONObject queue;try(InputStream input=new FileInputStream(manifest)){queue=new JSONObject(new String(readBytes(input),StandardCharsets.UTF_8));}
+            JSONArray values=queue.optJSONArray("items");
+            if(queue.optInt("schema_version")!=1||!queue.optBoolean("ready")||values==null||values.length()<1||values.length()>20000)throw new java.io.IOException("本机离线队列清单无效");
+            ArrayList<PreparedAudioItem> parsed=new ArrayList<>();File audioRoot=new File(root,"audio").getCanonicalFile();
+            for(int i=0;i<values.length();i++){
+                JSONObject item=values.getJSONObject(i);String sha=item.optString("audio_sha256","");String language=item.optString("language","");long bytes=item.optLong("bytes",0);
+                if(!sha.matches("[0-9a-f]{64}")||!("en".equals(language)||"zh".equals(language))||bytes<44||bytes>100L*1024*1024)throw new java.io.IOException("离线音频清单中的项目无效");
+                File file=new File(audioRoot,sha+".wav").getCanonicalFile();
+                if(!file.toPath().startsWith(audioRoot.toPath())||!file.isFile()||file.length()!=bytes||!looksLikeWav(file))throw new java.io.IOException("离线音频缺失或 WAV 无效："+sha.substring(0,12));
+                parsed.add(new PreparedAudioItem(file,language,sha));
+            }
+            localAudioItems=parsed;localAudioQueueId=queueId;localAudioQueueTitle=queue.optString("title","离线学习队列");
+            int saved=getSharedPreferences("reader_state",MODE_PRIVATE).getInt("learning_audio_index",0);
+            int requested=intent.getIntExtra("index",-1);
+            boolean sameQueue=queueId.equals(getSharedPreferences("reader_state",MODE_PRIVATE).getString("learning_audio_queue_id",""));
+            localAudioIndex=requested>=0?requested:(sameQueue?saved:0);
+            if(localAudioIndex>=parsed.size())localAudioIndex=0;
+            pendingSeekPosition=sameQueue?getSharedPreferences("reader_state",MODE_PRIVATE).getInt("learning_audio_position",0):0;
+            paused=intent.getBooleanExtra("restorePaused",false);
+            parsePlaybackPreferences(getSharedPreferences("reader_state",MODE_PRIVATE).getString("playback_preferences","{}"));
+            playLocalAudioAt(localAudioIndex);
+        }catch(Exception error){Log.e(TAG,"Could not start persistent learning audio queue",error);localAudioItems=java.util.Collections.emptyList();localAudioQueueId="";getSharedPreferences("reader_state",MODE_PRIVATE).edit().putBoolean("learning_audio_active",false).apply();emit("error",0,0,"本机离线播放失败："+error.getMessage());stopForeground(STOP_FOREGROUND_REMOVE);maybeIdle();}
+    }
+
+    private void playLocalAudioAt(int targetIndex){
+        if(!isLocalAudioQueue()||targetIndex<0||targetIndex>=localAudioItems.size())return;
+        PreparedAudioItem item=localAudioItems.get(targetIndex);
+        try{
+            if(!item.file.isFile()||!looksLikeWav(item.file)||!item.sha256.equals(sha256File(item.file)))throw new java.io.IOException("离线音频 SHA-256 校验失败："+item.sha256.substring(0,12));
+            handler.removeCallbacks(idleShutdown);++requestNo;discardPendingAudio();releasePlayer();deletePlayingAudio();
+            localAudioIndex=targetIndex;book="__prepared_audio__:"+localAudioQueueId;index=targetIndex;lang=item.language;text=item.sha256;playbackBookFile="";backgroundQueueEnabled=false;backgroundQueueLoading=false;paused=false;pausedByAudioFocus=false;playRequested=true;
+        speed=playbackSpeeds.containsKey(lang)?playbackSpeeds.get(lang):1f;getSharedPreferences("reader_state",MODE_PRIVATE).edit().putBoolean("background_session_active",false).putBoolean("learning_audio_active",true).putBoolean("learning_audio_should_play",!paused).putString("learning_audio_queue_id",localAudioQueueId).putInt("learning_audio_index",localAudioIndex).putFloat("learning_audio_speed",speed).apply();keepAwake();startForeground(NOTIFICATION,notification("离线连续播放 · "+(targetIndex+1)+" / "+localAudioItems.size()));emit("loading",0,0,null);
+            preparePlayer(item.file,requestNo);
+        }catch(Exception error){fail("离线音频播放失败："+error.getMessage());}
+    }
+
+    private boolean advanceLocalAudioQueue(int completedDuration){
+        if(!isLocalAudioQueue())return false;
+        int next=localAudioIndex+1;
+        if(next>=localAudioItems.size()){
+            localAudioIndex=0;getSharedPreferences("reader_state",MODE_PRIVATE).edit().putBoolean("learning_audio_active",false).putInt("learning_audio_index",0).apply();localAudioItems=java.util.Collections.emptyList();localAudioQueueId="";localAudioQueueTitle="";abandonPlaybackAudioFocus();emit("ended",completedDuration,completedDuration,null);maybeIdle();return true;
+        }
+        pendingSeekPosition=0;playLocalAudioAt(next);return true;
+    }
+
+    private String sha256File(File file)throws Exception{MessageDigest digest=MessageDigest.getInstance("SHA-256");try(InputStream input=new FileInputStream(file)){byte[] buffer=new byte[65536];int count;while((count=input.read(buffer))!=-1)digest.update(buffer,0,count);}StringBuilder out=new StringBuilder();for(byte value:digest.digest())out.append(String.format(Locale.ROOT,"%02x",value));return out.toString();}
     @Override public IBinder onBind(Intent intent){return null;}
 
     private boolean restoreBackgroundSession(int startId){
@@ -389,6 +463,10 @@ public final class ReaderService extends Service {
     }
 
     private void markBackgroundSession(boolean active,boolean shouldPlay){
+        if(isLocalAudioQueue()){
+            getSharedPreferences("reader_state",MODE_PRIVATE).edit().putBoolean("background_session_active",false).putBoolean("learning_audio_active",active).putBoolean("learning_audio_should_play",active&&shouldPlay).putString("learning_audio_queue_id",localAudioQueueId).putInt("learning_audio_index",localAudioIndex).apply();
+            return;
+        }
         getSharedPreferences("reader_state",MODE_PRIVATE).edit()
                 .putBoolean("background_session_active",active)
                 .putBoolean("background_should_play",active&&shouldPlay)
@@ -397,6 +475,7 @@ public final class ReaderService extends Service {
 
     private void begin(Intent intent){
         handler.removeCallbacks(idleShutdown);
+        if(isLocalAudioQueue()){getSharedPreferences("reader_state",MODE_PRIVATE).edit().putBoolean("learning_audio_active",false).apply();localAudioItems=java.util.Collections.emptyList();localAudioQueueId="";localAudioQueueTitle="";}
         int token=++requestNo;
         discardPendingAudio();
         releasePlayer();deletePlayingAudio();
@@ -569,6 +648,7 @@ public final class ReaderService extends Service {
     }
 
     private void handleTrackCompletion(int duration){
+        if(isLocalAudioQueue()){releasePlayer();deletePlayingAudio();advanceLocalAudioQueue(duration);return;}
         persist(0);playbackRetries.remove(new AudioKey(book,index,lang));releasePlayer();deletePlayingAudio();
         if(backgroundQueueEnabled&&(advanceBackgroundQueue()||advanceBackgroundBook()))return;
         backgroundQueueEnabled=false;markBackgroundSession(false,false);abandonPlaybackAudioFocus();emit("ended",duration,duration,null);maybeIdle();
@@ -768,6 +848,7 @@ public final class ReaderService extends Service {
     }
     private void resumePlayback(){
         if(player!=null&&paused){try{if(!requestPlaybackAudioFocus()){updateNotification("系统音频被占用，点击继续重试");emit("paused",safePosition(),safeDuration(),null);return;}pausedByAudioFocus=false;keepAwake();player.start();paused=false;markBackgroundSession(true,true);persist(player.getCurrentPosition());player.setPlaybackParams(player.getPlaybackParams().setSpeed(speed));updateNotification("正在播放"+langName());emit("playing",player.getCurrentPosition(),player.getDuration(),null);handler.post(ticker);if(backgroundQueueEnabled)refreshNativePrefetchWindow(index);}catch(Exception error){handlePlayerFailure("继续播放失败："+error.getMessage());}}
+        else if(player==null&&playRequested&&paused&&isLocalAudioQueue()){paused=false;pausedByAudioFocus=false;playLocalAudioAt(localAudioIndex);}
         else if(player==null&&playRequested&&paused){paused=false;pausedByAudioFocus=false;markBackgroundSession(true,true);keepAwake();updateNotification("正在准备"+langName()+"配音");emit("loading",0,0,null);if(backgroundQueueEnabled)refreshNativePrefetchWindow(index);}
         else if(player==null&&paused&&index>=0&&text!=null&&!text.isEmpty()){
             if(!requestPlaybackAudioFocus()){updateNotification("系统音频被占用，点击继续重试");emit("paused",0,0,null);return;}
@@ -783,6 +864,7 @@ public final class ReaderService extends Service {
         if(announce){persist(position);emit("stopped",position,player==null?0:safeDuration(),null);}
         markBackgroundSession(false,false);
         playRequested=false;paused=false;pausedByAudioFocus=false;backgroundQueueLoading=false;backgroundQueueEnabled=false;
+        localAudioItems=java.util.Collections.emptyList();localAudioQueueId="";localAudioQueueTitle="";
         playbackLoadFile="";playbackLoadBook="";if(playbackBookLoadTask!=null)playbackBookLoadTask.cancel(true);discardPendingAudio();
         releasePlayer();deletePlayingAudio();clearPrefetch();abandonPlaybackAudioFocus();stopForeground(STOP_FOREGROUND_REMOVE);releaseWakeLock();stopSelf();
     }
@@ -930,6 +1012,9 @@ public final class ReaderService extends Service {
     private String errorText(Throwable error){Throwable cause=error;while(cause.getCause()!=null)cause=cause.getCause();return cause.getMessage()==null?cause.toString():cause.getMessage();}
     private void persist(int position){
         if("__word__".equals(book)||book.isEmpty())return;
+        if(isLocalAudioQueue()){
+            lastProgressWrite=SystemClock.elapsedRealtime();getSharedPreferences("reader_state",MODE_PRIVATE).edit().putBoolean("learning_audio_active",true).putBoolean("learning_audio_should_play",!paused).putString("learning_audio_queue_id",localAudioQueueId).putInt("learning_audio_index",localAudioIndex).putInt("learning_audio_position",Math.max(0,position)).putFloat("learning_audio_speed",speed).apply();return;
+        }
         lastProgressWrite=SystemClock.elapsedRealtime();String key=hash(book);getSharedPreferences("reader_state",MODE_PRIVATE).edit().putString("last_book",book).putInt("last_index",index).putInt("last_lang_index","zh".equals(lang)?0:"en".equals(lang)?1:2).putInt("last_position",Math.max(0,position)).putFloat("last_speed",speed).putInt("p_"+key+"_i",index).putInt("p_"+key+"_l","zh".equals(lang)?0:"en".equals(lang)?1:2).putString("background_book",book).putString("background_lang",lang).putString("background_book_file",playbackBookFile==null?"":playbackBookFile).putBoolean("background_session_active",true).putBoolean("background_should_play",!paused).apply();
     }
     private String hash(String value){try{byte[] bytes=java.security.MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8));StringBuilder result=new StringBuilder();for(byte b:bytes)result.append(String.format(Locale.ROOT,"%02x",b));return result.toString();}catch(Exception error){return Integer.toHexString(value.hashCode());}}
@@ -939,7 +1024,7 @@ public final class ReaderService extends Service {
     }
     private void updateMediaSession(String state,int position,int duration){
         if(mediaSession==null)return;
-        String title=book==null||book.isEmpty()||"__word__".equals(book)?text:new File(book).getName();
+        String title=isLocalAudioQueue()?localAudioQueueTitle:(book==null||book.isEmpty()||"__word__".equals(book)?text:new File(book).getName());
         if(title==null||title.isEmpty())title="FishTTS 三语听书";
         title=title.replaceFirst("(?i)\\.txt$","");
         MediaMetadata metadata=new MediaMetadata.Builder().putString(MediaMetadata.METADATA_KEY_TITLE,title)
@@ -967,7 +1052,7 @@ public final class ReaderService extends Service {
         Intent open=new Intent(this,MainActivity.class);PendingIntent content=PendingIntent.getActivity(this,0,open,PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE);
         String action=paused?RESUME:PAUSE,title=paused?"继续":"暂停";Intent control=new Intent(this,ReaderService.class).setAction(action);PendingIntent toggle=Build.VERSION.SDK_INT>=26?PendingIntent.getForegroundService(this,action.hashCode(),control,PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE):PendingIntent.getService(this,action.hashCode(),control,PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE);
         Notification.Builder builder=Build.VERSION.SDK_INT>=26?new Notification.Builder(this,CHANNEL):new Notification.Builder(this);
-        String display=book==null||book.isEmpty()||"__word__".equals(book)?"FishTTS 三语听书":new File(book).getName().replaceFirst("(?i)\\.txt$","");
+        String display=isLocalAudioQueue()?localAudioQueueTitle:(book==null||book.isEmpty()||"__word__".equals(book)?"FishTTS 三语听书":new File(book).getName().replaceFirst("(?i)\\.txt$",""));
         builder.setSmallIcon(android.R.drawable.ic_media_play).setCategory(Notification.CATEGORY_TRANSPORT).setContentTitle(display).setContentText(status).setContentIntent(content).setOngoing(true).setOnlyAlertOnce(true).addAction(paused?android.R.drawable.ic_media_play:android.R.drawable.ic_media_pause,title,toggle).setVisibility(Notification.VISIBILITY_PUBLIC);
         if(mediaSession!=null)builder.setStyle(new Notification.MediaStyle().setMediaSession(mediaSession.getSessionToken()).setShowActionsInCompactView(0));
         return builder.build();

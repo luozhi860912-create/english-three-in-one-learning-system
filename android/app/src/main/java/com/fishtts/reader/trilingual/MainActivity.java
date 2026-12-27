@@ -1121,6 +1121,12 @@ public final class MainActivity extends Activity {
             if (Build.VERSION.SDK_INT >= 26) startForegroundService(i); else startService(i);
             promptBackgroundPlaybackAllowance();
         }
+        @JavascriptInterface public boolean playPreparedQueue(String queueId) {
+            if (queueId == null || !queueId.matches("q-[0-9a-f]{28}")) return false;
+            Intent i = new Intent(MainActivity.this, ReaderService.class).setAction(ReaderService.START_LOCAL_QUEUE).putExtra("queueId", queueId).putExtra("index", -1);
+            try { if (Build.VERSION.SDK_INT >= 26) startForegroundService(i); else startService(i); promptBackgroundPlaybackAllowance(); return true; }
+            catch (Exception error) { Log.e("EnglishThreeInOne", "Could not start prepared offline audio queue", error); return false; }
+        }
         @JavascriptInterface public String speechVoiceLabel(String lang) {
             return "zh".equals(lang) ? "FishTTS 离线中文 · Matcha" : ("kitten".equals(BuildConfig.ENGLISH_TTS_ENGINE) ? "FishTTS 离线英文 · Kitten 3F" : "FishTTS 离线英文 · Kokoro AF Bella");
         }

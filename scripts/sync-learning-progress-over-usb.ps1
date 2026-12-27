@@ -1,13 +1,9 @@
 $ErrorActionPreference = 'Stop'
 
-$repoRoot = Split-Path -Parent $PSScriptRoot
-$projectRoot = Join-Path $repoRoot 'windows'
-$adb = Join-Path $env:LOCALAPPDATA 'Android\Sdk\platform-tools\adb.exe'
-if (-not (Test-Path -LiteralPath $adb -PathType Leaf)) {
-  $adbCommand = Get-Command adb -ErrorAction SilentlyContinue
-  if ($adbCommand) { $adb = $adbCommand.Source }
-}
-$phonePackage = 'com.bxyxg.englishthreeinone.seamless'
+$projectRoot = Split-Path -Parent $PSScriptRoot
+$adbCommand = Get-Command adb.exe -ErrorAction SilentlyContinue
+$adb = if ($adbCommand) { $adbCommand.Source } else { 'C:\Users\bxyxg\AppData\Local\Android\Sdk\platform-tools\adb.exe' }
+$phonePackageCandidates = @('com.bxyxg.englishthreeinone', 'com.bxyxg.englishthreeinone.seamless')
 $pcApi = 'http://127.0.0.1:8790'
 $phoneApi = 'http://127.0.0.1:18791'
 
@@ -65,8 +61,15 @@ $deviceLines = @(& $adb devices)
 $readyDevices = @($deviceLines | Where-Object { $_ -match '^\S+\s+device$' })
 if ($readyDevices.Count -ne 1) { throw '请只连接一台手机，并在手机上允许 USB 调试。' }
 $serial = ($readyDevices[0] -split '\s+')[0]
-$installed = @(& $adb -s $serial shell pm path $phonePackage)
-if (-not ($installed -match 'package:')) { throw '没有检测到主用户里的无缝播放版 APK。' }
+$installedPackages = @(
+  foreach ($candidate in $phonePackageCandidates) {
+    $packagePaths = @(& $adb -s $serial shell pm path $candidate)
+    if ($packagePaths -match 'package:') { $candidate }
+  }
+)
+if ($installedPackages.Count -eq 0) { throw "没有检测到英语三合一学习应用（候选包名：$($phonePackageCandidates -join ', ')）。" }
+if ($installedPackages.Count -gt 1) { throw "检测到多个英语三合一包名：$($installedPackages -join ', ')。为避免同步到错误应用，请先确认只保留一个已安装版本。" }
+$phonePackage = $installedPackages[0]
 & $adb -s $serial shell monkey -p $phonePackage 1 | Out-Null
 if ($LASTEXITCODE -ne 0) { throw '启动手机学习应用失败。' }
 & $adb -s $serial forward --remove tcp:18791 2>$null | Out-Null
@@ -119,6 +122,32 @@ $payload = ConvertTo-Json -InputObject $merged -Depth 100 -Compress
 $pcImport = Invoke-RestMethod -Method Post -Uri "$pcApi/api/import" -ContentType 'application/json; charset=utf-8' -Body $payload -TimeoutSec 180
 $phoneImport = Invoke-RestMethod -Method Post -Uri "$phoneApi/api/import" -ContentType 'application/json; charset=utf-8' -Body $payload -TimeoutSec 180
 
+# Move only content-addressed, ready WAV assets over the existing USB ADB tunnel.
+# PC audio remains outside Git and the phone stores it below its permanent learning-audio directory.
+$audioQueuesSynced = 0
+$audioObjectsSent = 0
+$pcAudio = Invoke-RestMethod "$pcApi/api/offline-audio/queues" -TimeoutSec 30
+foreach ($queueRef in @($pcAudio.queues)) {
+  if (-not $queueRef.ready -or -not $queueRef.queue_id) { continue }
+  $queue = Invoke-RestMethod "$pcApi/api/offline-audio/queue/$($queueRef.queue_id)" -TimeoutSec 60
+  foreach ($audioItem in @($queue.items)) {
+    $sha = [string]$audioItem.audio_sha256
+    if ($sha -notmatch '^[0-9a-f]{64}$') { throw "离线队列中出现无效 SHA-256：$($queueRef.queue_id)" }
+    $present = Invoke-RestMethod "$phoneApi/api/offline-audio/has?sha256=$sha" -TimeoutSec 20
+    if ($present.present) { continue }
+    $tempAudio = [IO.Path]::Combine([IO.Path]::GetTempPath(), "english-three-in-one-$sha.wav")
+    try {
+      Invoke-WebRequest "$pcApi/api/offline-audio/object/$sha" -OutFile $tempAudio -TimeoutSec 180
+      Invoke-WebRequest -Method Put -Uri "$phoneApi/api/offline-audio/object/$sha" -InFile $tempAudio -ContentType 'audio/wav' -TimeoutSec 180 | Out-Null
+      $audioObjectsSent++
+    }
+    finally { Remove-Item -LiteralPath $tempAudio -Force -ErrorAction SilentlyContinue }
+  }
+  $queueJson = ConvertTo-Json -InputObject $queue -Depth 100 -Compress
+  Invoke-RestMethod -Method Post -Uri "$phoneApi/api/offline-audio/queue-import" -ContentType 'application/json; charset=utf-8' -Body $queueJson -TimeoutSec 180 | Out-Null
+  $audioQueuesSynced++
+}
+
 foreach ($targetApi in @($pcApi,$phoneApi)) {
   foreach ($session in @($merged.activity_sessions)) {
     $body = [ordered]@{session_id=$session.session_id;scope_key=$session.scope_key;mode=$session.mode;cursor=$session.cursor;queue=(Parse-JsonOrDefault ([string]$session.queue_json) @());state=(Parse-JsonOrDefault ([string]$session.state_json) @{});status=$session.status}
@@ -138,5 +167,6 @@ if ($pcAfter.stats.tracked_words -ne $phoneAfter.stats.tracked_words -or $pcAfte
 Write-Host 'USB 双端同步完成。'
 Write-Host "备份目录：$backupDir"
 Write-Host "评级事件并集：$(@($merged.events).Count)；文章任务：$(@($merged.study_packs).Count)；词库任务：$(@($merged.vocabulary_tasks).Count)"
+Write-Host "离线音频队列：$audioQueuesSynced 个；本次新增 WAV：$audioObjectsSent 个（只增量传输）。"
 Write-Host "手机与电脑统计一致：单词 $($pcAfter.stats.tracked_words)，文章学习包 $($pcAfter.stats.packs)。"
 Write-Host '同步只走 USB/本机端口，不使用互联网。'
