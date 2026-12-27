@@ -16,6 +16,12 @@ This repository contains source code and build configuration. It does not contai
 
 The Android app source expects separately supplied dictionary chunks, article assets and manifest, and compatible voice model files under `android/app/src/main/assets/`. Without those assets, a build is not a complete offline learning app and the related screens or voice engines may have no content. The public source repository does not fetch or recreate those private datasets.
 
+## Shared subtitle learning packages
+
+The downloader, translator, and learner now share the version 1 manifest in `learning_asset_protocol.py`. Set `ENGLISH_LEARNING_ROOT` to the same local folder in each process, or set `learning_root` in `windows/config.json`. The downloader can copy completed SRT files to `inbox`; the translator validates cue IDs and timestamps and writes bilingual `cues.jsonl`, `units.jsonl`, and FTTS into `ready`; the learner lists verified ready packages at `/api/learning-assets` and imports one with `POST /api/import-learning-asset`. Import creates a normal article study pack in the existing learning database. It does not alter existing schema, progress, ratings, or sync records.
+
+Source audio is marked unknown/unverified unless separately confirmed. These first-stage subtitle packages are ready for reading and do not claim that original English listening is available. Android receives the imported learning task and its progress through the existing USB JSON sync; subtitle package media is not embedded in progress JSON.
+
 ## Windows quick start
 
 1. Install Python 3.11 or newer.

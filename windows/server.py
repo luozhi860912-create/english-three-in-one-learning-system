@@ -7,6 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
+from learning_asset_protocol import learning_root, list_packages, load_manifest, package_path, sha256_file
 
 ROOT=Path(__file__).resolve().parent
 CONFIG=json.loads((ROOT/"config.json").read_text(encoding="utf-8"))
@@ -14,6 +15,7 @@ DATA=ROOT/"data"; WEB=ROOT/"web"; DATA.mkdir(exist_ok=True)
 DB=DATA/"learning.sqlite3"; PORT=int(CONFIG.get("port",8790))
 SOURCE=Path(CONFIG.get("word_database","")); MANIFEST=Path(CONFIG.get("fish_manifest",""))
 FISH_ROOT=Path(CONFIG.get("fish_source_root",""))
+LEARNING_ROOT=learning_root(CONFIG.get("learning_root"))
 LOCK=threading.RLock(); MLOCK=threading.Lock(); _manifest=None
 try: SHANGHAI=ZoneInfo("Asia/Shanghai")
 except Exception: SHANGHAI=timezone(timedelta(hours=8))
@@ -268,6 +270,49 @@ def create_pack(ids,title):
             batch.append((pid,k,surface,d.get("meaning",""),d.get("ipa",""),d.get("example_en",""),d.get("example_zh",""),n,aid,en,zh))
         c.executemany("INSERT INTO pack_words VALUES(?,?,?,?,?,?,?,?,?,?,?)",batch)
     return get_pack(pid)
+
+def import_learning_asset(content_id):
+    package=package_path(LEARNING_ROOT,"ready",str(content_id))
+    meta=load_manifest(package,verify_assets=True)
+    if meta.get("status")!="ready" or not meta.get("ready_for_reading"):
+        raise ValueError("素材包尚未达到可阅读状态")
+    unit_asset=next((a for a in meta.get("assets",[]) if a.get("role")=="units"),None)
+    if not unit_asset:raise ValueError("ready 素材包缺少 units.jsonl")
+    unit_path=package_path(LEARNING_ROOT,"ready",str(content_id),unit_asset.get("relative_path",""))
+    units=[]
+    for n,line in enumerate(unit_path.read_text(encoding="utf-8-sig").splitlines(),1):
+        if not line.strip():continue
+        item=json.loads(line)
+        en=str(item.get("en") or "").strip();zh=str(item.get("zh") or "").strip()
+        if not en or not zh:raise ValueError(f"第 {n} 个学习单元缺少英文或中文")
+        units.append({"number":str(n),"unit_id":str(item.get("unit_id") or f"u{n:06d}"),"cue_ids":item.get("cue_ids",[]),"start_ms":item.get("start_ms"),"end_ms":item.get("end_ms"),"en":en,"zh":zh})
+    if not units:raise ValueError("素材包没有可学习的句子")
+    revision=f"{meta.get('content_revision','1')}.{meta.get('translation_revision',0)}"
+    source_path=f"resource://{content_id}/{revision}"
+    with LOCK,local() as c:
+        existing=c.execute("SELECT pack_id FROM pack_articles WHERE source_path=? ORDER BY rowid LIMIT 1",(source_path,)).fetchone()
+    if existing:return {"already_imported":True,"pack":get_pack(existing[0])}
+    counts=Counter();first={};occurrence_rows=[]
+    article_id="v51-"+str(content_id)
+    for ui,u in enumerate(units):
+        en=u["en"]
+        for ordinal,m in enumerate(TOKENS.finditer(en)):
+            surface=m.group(0);key=norm(surface);counts[key]+=1;first.setdefault(key,(surface,article_id,en,u["zh"]))
+            start=len(en[:m.start()].encode("utf-16-le"))//2
+            occurrence_rows.append((key,article_id,ui,ordinal,start,start+len(surface.encode("utf-16-le"))//2,surface))
+    lex=dictionary(list(counts));pid=uuid.uuid4().hex
+    title=str(meta.get("title") or content_id).strip()
+    category=str(meta.get("category") or "导入素材")
+    with LOCK,local() as c:
+        c.execute("INSERT INTO study_packs VALUES(?,?,?,?,?,?)",(pid,title,now(),1,sum(counts.values()),len(counts)))
+        c.execute("INSERT INTO pack_articles VALUES(?,?,?,?,?,?)",(pid,article_id,title,category,source_path,json.dumps(units,ensure_ascii=False)))
+        c.executemany("INSERT INTO word_occurrences VALUES(?,?,?,?,?,?,?,?)",[(pid,*row) for row in occurrence_rows])
+        batch=[]
+        for key,count in counts.items():
+            surface,aid,en,zh=first[key];entry=lex.get(key,{})
+            batch.append((pid,key,surface,entry.get("meaning",""),entry.get("ipa",""),entry.get("example_en",""),entry.get("example_zh",""),count,aid,en,zh))
+        c.executemany("INSERT INTO pack_words VALUES(?,?,?,?,?,?,?,?,?,?,?)",batch)
+    return {"already_imported":False,"pack":get_pack(pid)}
 
 def create_vocabulary_task(catalog_key,title):
     catalog_key=str(catalog_key or "").strip()
@@ -645,6 +690,9 @@ class Handler(BaseHTTPRequestHandler):
             if p=="/api/words":self.sendj(words({k:v[0] for k,v in q.items()}));return
             if p=="/api/word":
                 k=norm(q.get("q",[""])[0]);self.sendj({"word_key":k,**dictionary([k]).get(k,{}),**states_for([k]).get(k,{})});return
+            if p=="/api/learning-assets":
+                items=list_packages(LEARNING_ROOT,"ready",ready_only=True)
+                self.sendj({"root":str(LEARNING_ROOT),"items":items});return
             if p=="/api/articles":
                 status=q.get("status",["unassigned"])[0]
                 if status not in ("all","completed","incomplete","unassigned"):raise ValueError("文章任务筛选条件不正确")
@@ -779,6 +827,8 @@ class Handler(BaseHTTPRequestHandler):
                 with LOCK,local() as c:c.execute("INSERT INTO sentence_flags VALUES(?,?,?,?,?,?)",(fid,d.get("pack_id",""),d.get("article_id",""),int(d.get("unit_index",0)),d.get("reason","难句"),now()))
                 self.sendj({"ok":True,"flag_id":fid});return
             if p=="/api/import":self.sendj(import_data(self.jbody()));return
+            if p=="/api/import-learning-asset":
+                d=self.jbody();self.sendj(import_learning_asset(str(d.get("content_id") or "")));return
             if p=="/api/import/typewords":self.sendj(import_typewords(self.body()));return
             self.send_error(404)
         except KeyError as e:self.sendj({"error":str(e)},404)

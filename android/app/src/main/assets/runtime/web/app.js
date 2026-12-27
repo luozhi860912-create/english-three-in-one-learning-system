@@ -46,7 +46,7 @@ function speechErrorText(e){const detail=String(e?.message||e?.error||"").toLowe
 function reportSpeechError(e,token){if(token!==undefined&&token!==A.speechToken)return;toast(speechErrorText(e))}
 async function speak(x,lang,rate,token){
  if(!x)return true;
- if(window.Native?.speakStudy){if(token!==undefined&&token!==A.speechToken)return false;A.lastSpeechEngine=window.Native.speechVoiceLabel?window.Native.speechVoiceLabel(lang==="zh"?"zh":"en"):"FishTTS APK 内置离线语音";return new Promise((resolve,reject)=>{const id=(Number(A.nativeSpeechSequence)||0)+1;A.nativeSpeechSequence=id;let settled=false;const timer=setTimeout(()=>finish(false,Error("FishTTS 离线配音等待超时，请重新播放本段")),360000);const finish=(ok,error)=>{if(settled)return;settled=true;clearTimeout(timer);if(A.nativeSpeechJob?.id===id)A.nativeSpeechJob=null;if(error)reject(error);else resolve(ok)};A.nativeSpeechJob={id,finish,paused:false,lang};try{window.Native.speakStudy(String(x),lang==="zh"?"zh":"en",Number(rate)||1,id,nativeStudyBookId())}catch(error){finish(false,Error("启动 FishTTS 离线配音失败："+(error?.message||"请重试")))}})}
+ if(window.Native?.speakStudy){if(token!==undefined&&token!==A.speechToken)return false;A.lastSpeechEngine=window.Native.speechVoiceLabel?window.Native.speechVoiceLabel(lang==="zh"?"zh":"en"):"FishTTS APK 内置离线语音";return new Promise((resolve,reject)=>{const id=(Number(A.nativeSpeechSequence)||0)+1;A.nativeSpeechSequence=id;let settled=false;const timer=setTimeout(()=>finish(false,Error("FishTTS 离线配音等待超时，请重新播放本段")),360000);const finish=(ok,error)=>{if(settled)return;settled=true;clearTimeout(timer);if(A.nativeSpeechJob?.id===id)A.nativeSpeechJob=null;if(error)reject(error);else resolve(ok)};A.nativeSpeechJob={id,finish,paused:false,lang};try{window.Native.speakStudy(String(x),lang==="zh"?"zh":"en",Number(rate)||1,id)}catch(error){finish(false,Error("启动 FishTTS 离线配音失败："+(error?.message||"请重试")))}})}
  if((!window.speechSynthesis||typeof SpeechSynthesisUtterance==="undefined")&&!A.windowsSpeech)throw Error("当前浏览器和 Windows 都没有可用的系统语音服务");
  const voices=await getSpeechVoices();if(token!==undefined&&token!==A.speechToken)return false;const v=chooseVoice(lang);if(!v){if(!A.windowsSpeech)throw Error("浏览器没有"+(lang==="zh"?"中文":"英文")+"声音，且 Windows 本机语音备用服务不可用。");A.lastSpeechEngine="Windows 本机 · "+(lang==="zh"?"中文":"英文");return speakWindows(String(x),lang,rate,token)}A.lastSpeechEngine=v.name;const u=new SpeechSynthesisUtterance(String(x));u.lang=v.lang||(lang==="zh"?"zh-CN":"en-US");u.rate=Number(rate)||1;u.volume=1;u.voice=v;
  return new Promise((resolve,reject)=>{
@@ -57,17 +57,6 @@ async function speak(x,lang,rate,token){
   if(token!==undefined&&token!==A.speechToken){finish(false);return}
   try{speechSynthesis.speak(u)}catch(e){finish(false,Error("无法启动系统语音："+e.message))}
  });
-}
-function nativeStudyBookId(){if(!A.nativeStudyBookId)A.nativeStudyBookId="__study_"+Date.now().toString(36)+"_"+Math.random().toString(36).slice(2,12);return A.nativeStudyBookId}
-async function prefetchNativeSpeechAhead(rows,token,alive){
- if(!window.Native?.prefetchStudy||!window.Native?.studyAudioReady||!Array.isArray(rows)||!rows.length)return true;
- const book=nativeStudyBookId();let next=Number(A.nativeSpeechSequence)||0;const items=[];
- for(const row of rows){const text=String(row?.text||""),lang=row?.lang==="zh"?"zh":"en";if(!text.trim())continue;items.push({index:++next,lang,text})}
- if(!items.length)return true;
- try{window.Native.prefetchStudy(book,JSON.stringify(items))}catch(error){throw Error("后续语音预生成启动失败："+(error?.message||"请重试"))}
- const deadline=Date.now()+45000;
- while(Date.now()<deadline){if(token!==undefined&&token!==A.speechToken||alive&&!alive())return false;if(items.every(item=>window.Native.studyAudioReady(book,item.index,item.lang)))return true;await wait(100)}
- throw Error("本段语音预生成超时，播放停在当前语段")
 }
 async function speakWindows(text,lang,rate,token){const r=await fetch("/api/tts",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({text,lang,rate:Number(rate)||1})});if(token!==undefined&&token!==A.speechToken)return false;if(!r.ok){let message="Windows 本机声音生成失败";try{const d=await r.json();message=d.error||message}catch{}throw Error(message)}const blob=await r.blob();if(token!==undefined&&token!==A.speechToken)return false;const url=URL.createObjectURL(blob),audio=new Audio(url);audio.volume=1;return new Promise((resolve,reject)=>{let settled=false;const timer=setTimeout(()=>finish(false,Error("本机语音音频播放超时")),90000);const finish=(ok,error)=>{if(settled)return;settled=true;clearTimeout(timer);audio.onended=audio.onerror=null;if(A.audioJob?.audio===audio)A.audioJob=null;URL.revokeObjectURL(url);if(error)reject(error);else resolve(ok)};A.audioJob={audio,url,finish};audio.onended=()=>finish(true);audio.onerror=()=>finish(false,Error("浏览器无法播放 Windows 本机语音音频"));if(token!==undefined&&token!==A.speechToken){finish(false);return}audio.play().then(()=>{if(A.page==="listen"&&A.listen?.paused)audio.pause()}).catch(e=>finish(false,Error("Windows 本机语音播放失败："+(e?.message||"浏览器拒绝播放"))))})}
 function speakOnce(x,lang,rate){const t=beginSpeech();return speak(x,lang,rate,t).catch(e=>reportSpeechError(e,t))}
@@ -418,10 +407,9 @@ async function runListeningQueue(s){
      if(masteryLevel(w.s_level)>=3||masteryLevel(w.s_level)===0){await say(Array.from(tokenText).join(" "),"en",A.speed.en);if(!alive())return}
      if(!preReadSeen.has(key)){await say(tokenText,"en",A.speed.en);if(!alive())return}await delay(180)
     }
-    if(mode==="smart"||mode==="bilingual")await prefetchNativeSpeechAhead([{text:u.en,lang:"en"},{text:u.zh,lang:"zh"},{text:u.en,lang:"en"}],token,alive);
     if((mode==="smart"||mode==="bilingual"||mode==="english")&&String(u.en||"").trim()){await say(u.en,"en",A.speed.en);if(!alive())return}
     if(mode==="smart"||mode==="bilingual"){await delay(400);if(String(u.zh||"").trim())await say(u.zh,"zh",A.speed.zh);if(!alive())return;await delay(300);if(String(u.en||"").trim())await say(u.en,"en",A.speed.en);if(!alive())return}
-    if(mode==="zh-en"){await prefetchNativeSpeechAhead([{text:u.zh,lang:"zh"},{text:u.en,lang:"en"}],token,alive);if(String(u.zh||"").trim())await say(u.zh,"zh",A.speed.zh);if(!alive())return;await delay(240);if(String(u.en||"").trim())await say(u.en,"en",A.speed.en);if(!alive())return}
+    if(mode==="zh-en"){if(String(u.zh||"").trim())await say(u.zh,"zh",A.speed.zh);if(!alive())return;await delay(240);if(String(u.en||"").trim())await say(u.en,"en",A.speed.en);if(!alive())return}
     if(mode==="zh"&&String(u.zh||"").trim()){await say(u.zh,"zh",A.speed.zh);if(!alive())return}
     const complete=ii===indices.length-1,nextIndex=complete?ui:indices[ii+1];
     try{await saveListenProgress(article,nextIndex,complete)}catch(e){toast("语段已读完，但断点没有保存："+e.message)}
@@ -451,17 +439,28 @@ async function makePack(){
  try{A.pack=await post("/api/packs",{article_ids:Array.from(A.selected),title:$("#ptitle").value||""});A.selected.clear();A.packTab="overview";go("packs");toast("完成："+A.pack.unique_words+" 个去重词形")}
  catch(e){toast(e.message)}finally{b.disabled=false;b.textContent="生成文章词表"}
 }
+
+function setupReadyAssetImport(){
+ const select=$("#readyAssetSelect"),status=$("#readyAssetStatus"),importBtn=$("#importReadyAsset"),refreshBtn=$("#refreshReadyAssets");
+ if(!select||!status||!importBtn||!refreshBtn)return;
+ const refresh=async()=>{refreshBtn.disabled=true;importBtn.disabled=true;status.textContent="正在校验本机素材包…";try{const data=await api("/api/learning-assets"),items=data.items||[];select.innerHTML='<option value="">'+(items.length?"选择要导入的字幕包":"没有可导入的 ready 包")+'</option>'+items.map(x=>'<option value="'+esc(x.content_id)+'">'+esc(x.title||x.content_id)+' · '+esc(x.content_id.slice(0,8))+'</option>').join("");status.textContent=items.length+" 个素材包已通过文件与哈希校验。原声状态按清单标记。";importBtn.disabled=!items.length;}catch(error){select.innerHTML='<option value="">读取失败</option>';status.textContent="读取失败："+error.message;}finally{refreshBtn.disabled=false;}};
+ refreshBtn.onclick=refresh;
+ select.onchange=()=>{importBtn.disabled=!select.value;};
+ importBtn.onclick=async()=>{if(!select.value)return;importBtn.disabled=true;try{const result=await post("/api/import-learning-asset",{content_id:select.value});A.pack=result.pack;A.vocabTask=null;A.packTab="overview";toast(result.already_imported?"该字幕包已导入，已打开原任务":"字幕包已导入为文章任务");packDetail(A.pack);}catch(error){toast("导入失败："+error.message);}finally{importBtn.disabled=!select.value;}};
+ refresh();
+}
 async function packs(){
  const d=await api("/api/packs");if(A.pack&&A.packTab!=="list")return packDetail(A.pack);if(A.vocabTask&&A.packTab==="vocab")return vocabTaskDetail(A.vocabTask);A.pack=null;A.vocabTask=null;
  const cats=(await api("/api/catalogs")).catalogs||[],groups={};cats.forEach(x=>(groups[x.source]||(groups[x.source]=[])).push(x));
  const options=Object.entries(groups).map(([src,items])=>'<optgroup label="'+esc(src)+'">'+items.map(x=>'<option value="'+esc(x.catalog_key)+'">'+esc(x.label)+' · '+Number(x.item_count||0).toLocaleString()+'</option>').join("")+'</optgroup>').join("");
  view.innerHTML='<div class="page-heading"><div><p class="eyebrow">可继续的学习内容</p><h1>学习任务</h1><p class="subline">文章与词库共用同一份听力 L / 拼写 S 熟练度。</p></div><button class="btn primary" data-page="articles">+ 新建文章任务</button></div>'+
+ '<section class="card" style="margin:0 0 16px"><div class="section-title" style="margin-top:0"><div><p class="eyebrow">三项目素材共享</p><h2>导入双语字幕包</h2><div class="muted small-text">仅导入已校验的 ready 包；原学习记录保持不变。</div></div></div><div class="toolbar"><select id="readyAssetSelect" class="form-control"><option value="">读取本机素材…</option></select><button id="refreshReadyAssets" class="btn ghost">刷新</button><button id="importReadyAsset" class="btn primary" disabled>导入为文章任务</button></div><div id="readyAssetStatus" class="muted small-text" style="margin-top:8px">正在读取共享素材目录…</div></section>'+
  '<section class="card" style="margin-bottom:16px"><div class="section-title" style="margin-top:0"><div><p class="eyebrow">新建词库任务</p><h2>从任意分类创建</h2><div class="muted small-text">沿用所选词库的原有词序和词条；例句会显示所有已建文章任务中的相关语境。</div></div></div><div class="toolbar"><input id="vocabTaskTitle" class="form-control" placeholder="任务名称（可留空）"><select id="vocabTaskCatalog" class="form-control">'+options+'</select><button id="makeVocabTask" class="btn primary">创建词库任务</button></div></section>'+
  '<div class="section-title"><h2>文章学习任务</h2></div>'+
  (d.packs.length?'<div class="grid two">'+d.packs.map(x=>'<article class="card pack-card"><div><h3>'+esc(x.title)+'</h3><div class="muted small-text">'+esc(x.created_at)+' · '+x.article_count+' 篇 · '+Number(x.token_occurrences).toLocaleString()+' 词次 · '+x.unique_words+' 词形</div></div><button class="btn soft" data-open="'+x.pack_id+'">打开任务</button></article>').join("")+'</div>':'<section class="card empty-state"><h3>还没有文章任务</h3><p>可以先挑一至三篇双语文章，创建文章学习任务。</p><button class="btn ghost" data-page="articles">选择文章</button></section>')+
  '<div class="section-title"><h2>词库学习任务</h2></div>'+
  (d.vocabulary_tasks?.length?'<div class="grid two">'+d.vocabulary_tasks.map(x=>'<article class="card vocab-task-card"><div><h3>'+esc(x.title)+'</h3><div class="muted small-text">'+esc(x.created_at)+' · '+esc(x.source)+' · '+esc(x.catalog_label)+' · '+Number(x.item_count||0).toLocaleString()+' 词条</div></div><button class="btn soft" data-open-vocab="'+x.task_id+'">打开任务</button></article>').join("")+'</div>':'<section class="card empty-state"><h3>还没有词库任务</h3><p>在上方选择词库分类后即可创建。</p></section>');
- view.querySelectorAll("[data-page]").forEach(b=>b.onclick=()=>go(b.dataset.page));view.querySelectorAll("[data-open]").forEach(b=>b.onclick=async()=>{A.vocabTask=null;A.pack=await api("/api/pack/"+b.dataset.open);A.packTab="overview";packDetail(A.pack)});view.querySelectorAll("[data-open-vocab]").forEach(b=>b.onclick=async()=>{A.pack=null;A.vocabTask=await api("/api/vocab-task/"+b.dataset.open);A.packTab="vocab";vocabTaskDetail(A.vocabTask)});
+ setupReadyAssetImport();view.querySelectorAll("[data-page]").forEach(b=>b.onclick=()=>go(b.dataset.page));view.querySelectorAll("[data-open]").forEach(b=>b.onclick=async()=>{A.vocabTask=null;A.pack=await api("/api/pack/"+b.dataset.open);A.packTab="overview";packDetail(A.pack)});view.querySelectorAll("[data-open-vocab]").forEach(b=>b.onclick=async()=>{A.pack=null;A.vocabTask=await api("/api/vocab-task/"+b.dataset.open);A.packTab="vocab";vocabTaskDetail(A.vocabTask)});
  $("#makeVocabTask").onclick=async()=>{const b=$("#makeVocabTask");b.disabled=true;try{A.vocabTask=await post("/api/vocab-tasks",{catalog_key:$("#vocabTaskCatalog").value,title:$("#vocabTaskTitle").value||""});A.packTab="vocab";vocabTaskDetail(A.vocabTask);toast("词库任务已创建")}catch(e){toast("创建失败："+e.message)}finally{b.disabled=false}}
 }
 function vocabTaskDetail(task){

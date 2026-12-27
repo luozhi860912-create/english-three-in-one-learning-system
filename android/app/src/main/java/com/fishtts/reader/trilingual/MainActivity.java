@@ -355,6 +355,7 @@ public final class MainActivity extends Activity {
                 copyDictionaryDatabase(source);
             }
             copyAsset("runtime/server.py", new File(runtime, "server.py"), 0L, true);
+            copyAsset("runtime/learning_asset_protocol.py", new File(runtime, "learning_asset_protocol.py"), 0L, true);
             copyAsset("runtime/web/index.html", new File(runtimeWeb, "index.html"), 0L, true);
             copyAsset("runtime/web/app.js", new File(runtimeWeb, "app.js"), 0L, true);
             copyAsset("runtime/web/styles.css", new File(runtimeWeb, "styles.css"), 0L, true);
@@ -364,6 +365,7 @@ public final class MainActivity extends Activity {
             config.put("word_database", source.getAbsolutePath());
             config.put("fish_manifest", new File(runtime, "bundled_output_manifest.json").getAbsolutePath());
             config.put("fish_source_root", booksDir.getAbsolutePath());
+            config.put("learning_root", new File(getFilesDir(), "learning-assets").getAbsolutePath());
             config.put("apk_path", getPackageCodePath());
             writeAtomic(new File(runtime, "config.json"), config.toString().getBytes(StandardCharsets.UTF_8));
 
@@ -1109,39 +1111,15 @@ public final class MainActivity extends Activity {
             if (Build.VERSION.SDK_INT >= 26) startForegroundService(i); else startService(i);
             promptBackgroundPlaybackAllowance();
         }
-        @JavascriptInterface public void speakStudy(String text, String lang, float speed, int requestId, String studyBook) {
+        @JavascriptInterface public void speakStudy(String text, String lang, float speed, int requestId) {
             if (text == null || text.trim().isEmpty()) return;
             Intent i = new Intent(MainActivity.this, ReaderService.class).setAction(ReaderService.PLAY);
-            String cacheBook = studyBook != null && studyBook.startsWith("__study_") && studyBook.length() <= 100 ? studyBook : "__word__";
-            i.putExtra("book", cacheBook); i.putExtra("index", requestId); i.putExtra("lang", "zh".equals(lang) ? "zh" : "en");
+            i.putExtra("book", "__word__"); i.putExtra("index", requestId); i.putExtra("lang", "zh".equals(lang) ? "zh" : "en");
             i.putExtra("text", text); i.putExtra("speed", speed);
             i.putExtra("playbackPreferences", getSharedPreferences("reader_state", MODE_PRIVATE).getString("playback_preferences", "{}"));
             i.putExtra("totalUnits", -1);
             if (Build.VERSION.SDK_INT >= 26) startForegroundService(i); else startService(i);
             promptBackgroundPlaybackAllowance();
-        }
-        @JavascriptInterface public void prefetchStudy(String studyBook, String itemsJson) {
-            if (studyBook == null || !studyBook.startsWith("__study_") || studyBook.length() > 100 || itemsJson == null || itemsJson.length() > 300_000) return;
-            try {
-                JSONArray input = new JSONArray(itemsJson), safe = new JSONArray();
-                for (int n = 0; n < input.length() && n < 48; n++) {
-                    JSONObject row = input.optJSONObject(n); if (row == null) continue;
-                    int index = row.optInt("index", -1); String lang = row.optString("lang", ""), text = row.optString("text", "");
-                    if (index < 0 || !("en".equals(lang) || "zh".equals(lang)) || text.trim().isEmpty()) continue;
-                    safe.put(new JSONObject().put("index", index).put("lang", lang).put("text", text));
-                }
-                if (safe.length() == 0) return;
-                int center = safe.getJSONObject(0).getInt("index");
-                Intent i = new Intent(MainActivity.this, ReaderService.class).setAction(ReaderService.PREFETCH)
-                        .putExtra("book", studyBook).putExtra("center", center).putExtra("items", safe.toString());
-                if (Build.VERSION.SDK_INT >= 26) startForegroundService(i); else startService(i);
-            } catch (Exception error) { Log.w("MainActivity", "Could not queue study audio pre-generation", error); }
-        }
-        @JavascriptInterface public boolean studyAudioReady(String studyBook, int index, String lang) {
-            if (studyBook == null || !studyBook.startsWith("__study_") || studyBook.length() > 100 || index < 0 || !("en".equals(lang) || "zh".equals(lang))) return false;
-            String filename = hash(studyBook) + "_" + index + "_" + lang + "_" + BuildConfig.ENGLISH_TTS_ENGINE + "_offline_v2.wav";
-            File file = new File(new File(getFilesDir(), "tts-audio"), filename);
-            return file.isFile() && file.length() > 44;
         }
         @JavascriptInterface public String speechVoiceLabel(String lang) {
             return "zh".equals(lang) ? "FishTTS 离线中文 · Matcha" : ("kitten".equals(BuildConfig.ENGLISH_TTS_ENGINE) ? "FishTTS 离线英文 · Kitten 3F" : "FishTTS 离线英文 · Kokoro AF Bella");

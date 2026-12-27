@@ -2,5 +2,6 @@
   "port": 8790,
   "word_database": "C:/path/to/wordlist.sqlite3",
   "fish_manifest": "C:/path/to/articles/bundled_output_manifest.json",
-  "fish_source_root": "C:/path/to/articles"
+  "fish_source_root": "C:/path/to/articles",
+  "learning_root": ""
 }
