@@ -8,6 +8,7 @@ venv/
 local.properties
 **/build/
 **/data/
+**/learning_root.local.json
 **/exports/
 **/logs/
 *.log
