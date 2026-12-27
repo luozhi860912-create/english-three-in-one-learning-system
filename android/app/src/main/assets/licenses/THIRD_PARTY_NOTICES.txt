@@ -1,0 +1,19 @@
+Offline speech components bundled in this application
+
+Sherpa-ONNX v2.0.1 Java API and Android native libraries
+- License: Apache License 2.0
+- Source: https://github.com/k2-fsa/sherpa-onnx/tree/v2.0.1
+
+Kokoro English model (Kokoro v0.19), voice af_bella (speaker id 1)
+- License: Apache License 2.0; model archive LICENSE is next to the model assets.
+- Model: https://huggingface.co/hexgrad/kLegacy
+
+KittenTTS Nano v0.2 FP16, expr-voice-3-f (speaker id 3)
+- License: Apache License 2.0; model archive LICENSE is next to the model assets.
+- Model: https://huggingface.co/KittenML/kitten-tts-nano-0.2
+
+Chinese Matcha Icefall Baker model and Vocos 22 kHz vocoder
+- Bundled for personal, non-commercial use. The training dataset/model documentation includes a non-commercial restriction; do not use this Chinese voice model commercially without obtaining the necessary rights.
+- Model documentation: https://k2-fsa.github.io/sherpa/onnx/tts/pretrained_models/matcha.html
+
+ONNX Runtime is bundled through the Sherpa-ONNX Android distribution; see the Sherpa-ONNX third-party notices and upstream licenses.

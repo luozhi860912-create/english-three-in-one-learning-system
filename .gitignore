@@ -1,0 +1,41 @@
+# Local and user data
+
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.gradle/
+local.properties
+**/build/
+**/data/
+**/exports/
+**/logs/
+*.log
+
+# Learning databases, backups, and exports
+*.sqlite
+*.sqlite3
+*.sqlite-*
+*.db
+*.db-*
+*.json.bak
+*.backup
+
+# APKs and generated Android assets
+*.apk
+*.aab
+android/app/src/main/assets/dictionary/
+android/app/src/main/assets/bundled_output/
+android/app/src/main/assets/bundled_output_manifest.json
+android/app/src/main/assets/tts/
+android/app/src/main/assets/migration/
+**/source-*.sqlite3
+windows/config.json
+
+# Credentials and local environment files
+.env
+.env.*
+*.pem
+*.p12
+*.keystore
+*.jks

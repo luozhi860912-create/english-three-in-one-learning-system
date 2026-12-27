@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#172c25">
+  <title>英语三合一学习系统</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="#" data-page="dashboard"><span class="brand-mark">E</span><span><strong>英语三合一</strong><small>听义 · 拼写 · 语境</small></span></a>
+    <nav class="main-nav" aria-label="主菜单">
+      <button data-page="dashboard" class="nav-link active">总览</button>
+      <button data-page="vocab" class="nav-link">词库学习</button>
+      <button data-page="articles" class="nav-link">双语文章</button>
+      <button data-page="listen" class="nav-link">听文章</button>
+      <button data-page="packs" class="nav-link">学习任务</button>
+      <button data-page="settings" class="nav-link">数据与设置</button>
+    </nav>
+    <div class="header-status"><span class="status-dot" id="serviceDot"></span><span id="serviceText">正在连接</span></div>
+  </header>
+  <main id="view" class="page-shell" aria-live="polite">
+    <div class="loading-card"><span class="spinner"></span>正在准备本地词库和文章索引…</div>
+  </main>
+  <div id="toast" class="toast" role="status"></div>
+  <dialog id="wordDialog" class="word-dialog"><div id="wordDialogBody"></div></dialog>
+  <footer class="footer">数据保存在本机 · 仅本机浏览器连接 · 听力 L 与拼写 S 独立记录</footer>
+  <script src="/app.js"></script>
+</body>
+</html>

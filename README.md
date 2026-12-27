@@ -1,0 +1,40 @@
+# English Three-in-One Learning System
+
+Windows local web application and Android companion source for vocabulary, bilingual article listening, spelling practice, and learning progress.
+
+## What is included
+
+- `windows/`: the local Python HTTP service, browser interface, Windows speech helper, launcher, and an example configuration.
+- `android/`: Android app source, the embedded browser interface and service, Gradle configuration, and licensed Sherpa-ONNX native runtime libraries.
+- `scripts/sync-learning-progress-over-usb.ps1`: a USB/ADB helper for merging learning progress between a Windows instance and the Android app.
+
+Both applications use local storage. The learning interface supports separate listening and spelling ratings, vocabulary and article study tasks, sentence context, playback controls, and independent English and Chinese playback speed settings. Android playback uses a foreground media service and MediaSession.
+
+## Data and assets are intentionally excluded
+
+This repository contains source code and build configuration. It does not contain the word databases, article text and indexes, personal learning records, backups, logs, APKs, or offline speech model weights. These assets can be several gigabytes and may have their own distribution terms. No learning records are included.
+
+The Android app source expects separately supplied dictionary chunks, article assets and manifest, and compatible voice model files under `android/app/src/main/assets/`. Without those assets, a build is not a complete offline learning app and the related screens or voice engines may have no content. The public source repository does not fetch or recreate those private datasets.
+
+## Windows quick start
+
+1. Install Python 3.11 or newer.
+2. Copy `windows/config.example.json` to `windows/config.json` and set paths to your locally held dictionary database and article index/source.
+3. Run `windows/启动英语三合一学习系统.bat`, or open a terminal in `windows/` and run `py -3.11 server.py`.
+4. Open `http://127.0.0.1:8790/`.
+
+The service creates local learning storage in `windows/data/`. Configure only datasets you are authorized to use. `config.json`, the database, and runtime exports are ignored by Git.
+
+## Android source
+
+Open `android/` in Android Studio with JDK 17, Android SDK 36, and Python 3.11 available to Chaquopy. The project uses Android Gradle Plugin 8.13.0 and Chaquopy 17.2.0. If Chaquopy cannot locate Python automatically, set the Gradle property `pythonExecutable` or environment variable `PYTHON_EXECUTABLE` to the Python 3.11 executable path.
+
+Available voice flavors are `kokoro` and `kitten`. Example tasks are `:app:assembleKokoroDebug` and `:app:assembleKittenDebug`. The source tree has no Gradle wrapper; use Android Studio or a compatible Gradle 8.13 installation. A full offline build also needs the separately supplied data and model assets described above.
+
+## USB progress sync
+
+Start the Windows service, connect and authorize the Android device over USB, then run `scripts/sync-learning-progress-over-usb.ps1` in PowerShell. The script discovers ADB from the standard Android SDK location or `PATH`; it writes pre-sync and merged JSON files under `windows/exports/USB同步备份/`. Keep those files private. The script does not send data to a network service.
+
+## Privacy and licensing
+
+Do not commit local `config.json`, databases, backups, model files, credentials, or exported progress. Review the asset licenses before adding any external data. Third-party Android notices and licenses included with the source are under `android/app/src/main/assets/licenses/`. This project does not yet declare a project-wide reuse license; public visibility alone does not grant permission to redistribute the code.
