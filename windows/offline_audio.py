@@ -77,19 +77,22 @@ class OfflineAudioManager:
         self._threads: dict[str, threading.Thread] = {}
 
     def _checked_dir(self, path: Path) -> Path:
-        path.mkdir(parents=True, exist_ok=True)
-        resolved = path.resolve()
+        candidate = Path(os.path.abspath(path))
         try:
-            resolved.relative_to(self.root)
+            relative = candidate.relative_to(self.root)
         except ValueError as error:
             raise ValueError("离线音频路径超出素材库") from error
         cursor = self.root
-        relative = resolved.relative_to(self.root)
         for part in relative.parts:
             cursor = cursor / part
+            if not cursor.exists():
+                cursor.mkdir()
             info = cursor.lstat()
             if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400):
                 raise ValueError("离线音频目录不能包含符号链接或 junction")
+        resolved = candidate.resolve()
+        if resolved != candidate:
+            raise ValueError("离线音频目录路径不能经过链接重解析")
         return resolved
 
     def _checked_file(self, path: Path) -> bool:
@@ -123,6 +126,16 @@ class OfflineAudioManager:
             if expected_bytes is not None and path.stat().st_size != int(expected_bytes):
                 return False
             return _digest_file(path) == sha256
+        except (OSError, ValueError, TypeError):
+            return False
+
+    def _object_metadata_valid(self, sha256: str, expected_bytes: int | None = None) -> bool:
+        try:
+            path = self._object_path(sha256)
+            if not self._checked_file(path):
+                return False
+            size = path.stat().st_size
+            return 44 <= size <= MAX_AUDIO_BYTES and (expected_bytes is None or size == int(expected_bytes))
         except (OSError, ValueError, TypeError):
             return False
 
@@ -185,6 +198,9 @@ class OfflineAudioManager:
         queue_id = "q-" + _digest(_canonical_json(fingerprint_data))[:28]
         path = self._job_path(queue_id)
         with self._lock:
+            current = self._threads.get(queue_id)
+            if current is not None and current.is_alive():
+                return self.get_job(queue_id)
             existing_queue = self._queue_path(queue_id)
             if self._checked_file(existing_queue):
                 try:
@@ -203,6 +219,8 @@ class OfflineAudioManager:
                     prior = json.loads(path.read_text(encoding="utf-8"))
                 except (OSError, ValueError):
                     prior = {}
+            if prior.get("status") in {"queued", "running", "cancelling"} and (prior.get("cancel_requested") or prior.get("status") == "cancelling"):
+                return self.get_job(queue_id)
             previous = {str(item.get("item_id")): item for item in prior.get("items", []) if isinstance(item, dict)}
             for item in normalized:
                 old = previous.get(item["item_id"], {})
@@ -268,30 +286,43 @@ class OfflineAudioManager:
         destination = self._object_path(sha)
         self._checked_dir(self.audio_dir)
         if destination.exists():
-            if not self._valid_object(sha, len(data)):
-                raise ValueError("同名音频对象校验失败")
-        else:
-            temporary = destination.with_name(f".{sha}.{threading.get_ident()}.part")
+            if self._valid_object(sha, len(data)):
+                return {"audio_sha256": sha, "bytes": len(data), "duration_ms": duration_ms}
+        temporary = destination.with_name(f".{sha}.{threading.get_ident()}.{time.time_ns()}.part")
+        try:
             with temporary.open("wb") as stream:
                 stream.write(data)
                 stream.flush()
                 os.fsync(stream.fileno())
+            if temporary.stat().st_size != len(data) or _digest_file(temporary) != sha:
+                raise ValueError("音频对象临时文件校验失败")
             os.replace(temporary, destination)
+        finally:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
         return {"audio_sha256": sha, "bytes": len(data), "duration_ms": duration_ms}
 
     def _run(self, job_id: str) -> None:
         with self._worker_lock:
             try:
-                job = json.loads(self._job_path(job_id).read_text(encoding="utf-8"))
-                job["status"] = "running"
-                self._write_job(job)
-                for index, item in enumerate(job.get("items", [])):
-                    latest = json.loads(self._job_path(job_id).read_text(encoding="utf-8"))
-                    if latest.get("cancel_requested"):
-                        latest["status"] = "cancelled"
-                        self._write_job(latest)
+                with self._lock:
+                    job = json.loads(self._job_path(job_id).read_text(encoding="utf-8"))
+                    if job.get("cancel_requested"):
+                        job["status"] = "cancelled"
+                        self._write_job(job)
                         return
-                    item = latest["items"][index]
+                    job["status"] = "running"
+                    self._write_job(job)
+                for index, item in enumerate(job.get("items", [])):
+                    with self._lock:
+                        latest = json.loads(self._job_path(job_id).read_text(encoding="utf-8"))
+                        if latest.get("cancel_requested"):
+                            latest["status"] = "cancelled"
+                            self._write_job(latest)
+                            return
+                        item = latest["items"][index]
                     if item.get("status") == "ready" and self._valid_object(str(item.get("audio_sha256") or ""), int(item.get("bytes", 0) or 0)):
                         continue
                     cached = self._cached_request(str(item.get("request_key") or ""))
@@ -307,19 +338,27 @@ class OfflineAudioManager:
                     except Exception as error:
                         item.update(status="failed", audio_sha256="", bytes=0, duration_ms=0, error=(str(error) or type(error).__name__)[:300])
                     # Re-read after synthesis so a concurrent cancel request is not overwritten.
-                    latest = json.loads(self._job_path(job_id).read_text(encoding="utf-8"))
-                    if latest.get("cancel_requested"):
-                        latest["status"] = "cancelled"
+                    with self._lock:
+                        latest = json.loads(self._job_path(job_id).read_text(encoding="utf-8"))
+                        if latest.get("cancel_requested"):
+                            latest["status"] = "cancelled"
+                            self._write_job(latest)
+                            return
+                        latest["items"][index] = item
+                        latest["status"] = "running"
                         self._write_job(latest)
+                with self._lock:
+                    job = json.loads(self._job_path(job_id).read_text(encoding="utf-8"))
+                    if job.get("cancel_requested"):
+                        job["status"] = "cancelled"
+                        self._write_job(job)
                         return
-                    latest["items"][index] = item
-                    latest["status"] = "running"
-                    self._write_job(latest)
-                job = json.loads(self._job_path(job_id).read_text(encoding="utf-8"))
                 failed = [item for item in job["items"] if item.get("status") != "ready" or not self._valid_object(str(item.get("audio_sha256") or ""), int(item.get("bytes", 0) or 0))]
                 if failed:
-                    job["status"] = "failed"
-                    self._write_job(job)
+                    with self._lock:
+                        latest = json.loads(self._job_path(job_id).read_text(encoding="utf-8"))
+                        latest["status"] = "cancelled" if latest.get("cancel_requested") else "failed"
+                        self._write_job(latest)
                     return
                 queue_items = []
                 for item in job["items"]:
@@ -347,15 +386,23 @@ class OfflineAudioManager:
                 }
                 queue_path = self._queue_path(job["queue_id"])
                 self._checked_dir(queue_path.parent)
-                _atomic_json(queue_path, queue)
-                job["status"] = "ready"
-                self._write_job(job)
+                with self._lock:
+                    latest = json.loads(self._job_path(job_id).read_text(encoding="utf-8"))
+                    if latest.get("cancel_requested"):
+                        latest["status"] = "cancelled"
+                        self._write_job(latest)
+                        return
+                    _atomic_json(queue_path, queue)
+                    latest["status"] = "ready"
+                    self._write_job(latest)
             except Exception as error:
                 try:
-                    job = json.loads(self._job_path(job_id).read_text(encoding="utf-8"))
-                    job["status"] = "failed"
-                    job["fatal_error"] = (str(error) or type(error).__name__)[:300]
-                    self._write_job(job)
+                    with self._lock:
+                        job = json.loads(self._job_path(job_id).read_text(encoding="utf-8"))
+                        job["status"] = "cancelled" if job.get("cancel_requested") else "failed"
+                        if job["status"] != "cancelled":
+                            job["fatal_error"] = (str(error) or type(error).__name__)[:300]
+                        self._write_job(job)
                 except Exception:
                     pass
             finally:
@@ -365,7 +412,7 @@ class OfflineAudioManager:
     def get_job(self, job_id: str) -> dict:
         job = json.loads(self._job_path(job_id).read_text(encoding="utf-8"))
         items = job.get("items", [])
-        done = sum(item.get("status") == "ready" and self._valid_object(str(item.get("audio_sha256") or ""), int(item.get("bytes", 0) or 0)) for item in items)
+        done = sum(item.get("status") == "ready" and self._object_metadata_valid(str(item.get("audio_sha256") or ""), int(item.get("bytes", 0) or 0)) for item in items)
         failed = sum(item.get("status") == "failed" for item in items)
         return {"job_id": job["job_id"], "queue_id": job["queue_id"], "status": job.get("status", "unknown"), "total": len(items), "done": done, "failed": failed, "bytes": sum(int(item.get("bytes", 0) or 0) for item in items if item.get("status") == "ready"), "error": job.get("fatal_error", ""), "queue_ready": job.get("status") == "ready"}
 
@@ -378,6 +425,7 @@ class OfflineAudioManager:
             if job.get("status") in {"ready", "failed", "cancelled"}:
                 return self.get_job(job_id)
             job["cancel_requested"] = True
+            job["status"] = "cancelling"
             self._write_job(job)
         return self.get_job(job_id)
 
@@ -387,6 +435,9 @@ class OfflineAudioManager:
             if not self._checked_file(path):
                 raise FileNotFoundError("音频任务不存在")
             job = json.loads(path.read_text(encoding="utf-8"))
+            current = self._threads.get(job_id)
+            if current is not None and current.is_alive():
+                return self.get_job(job_id)
             for item in job.get("items", []):
                 if item.get("status") != "ready" or not self._valid_object(str(item.get("audio_sha256") or ""), int(item.get("bytes", 0) or 0)):
                     item.update(status="pending", error="", audio_sha256="", bytes=0, duration_ms=0)
@@ -405,6 +456,10 @@ class OfflineAudioManager:
                 continue
             try:
                 job = json.loads(path.read_text(encoding="utf-8"))
+                if job.get("status") == "cancelling" or job.get("cancel_requested"):
+                    job["status"] = "cancelled"
+                    self._write_job(job)
+                    continue
                 if job.get("status") not in {"running", "queued"}:
                     continue
                 for item in job.get("items", []):
@@ -431,7 +486,7 @@ class OfflineAudioManager:
                     continue
                 if task_id and str(queue.get("task_id")) != task_id:
                     continue
-                valid = all(self._valid_object(str(item.get("audio_sha256") or ""), int(item.get("bytes", 0) or 0)) for item in queue.get("items", []))
+                valid = all(self._object_metadata_valid(str(item.get("audio_sha256") or ""), int(item.get("bytes", 0) or 0)) for item in queue.get("items", []))
                 result.append({"queue_id": queue.get("queue_id"), "task_kind": queue.get("task_kind"), "task_id": queue.get("task_id"), "title": queue.get("title"), "article_id": queue.get("article_id", ""), "item_count": len(queue.get("items", [])), "total_bytes": int(queue.get("total_bytes", 0)), "ready": bool(valid)})
             except (OSError, ValueError, TypeError):
                 continue

@@ -78,6 +78,7 @@ public final class ReaderService extends Service {
     private static final int RETAIN_RADIUS=40;
     private final ExecutorService generator=Executors.newFixedThreadPool(GENERATION_CONCURRENCY);
     private final ExecutorService playbackBookLoader=Executors.newSingleThreadExecutor();
+    private final ExecutorService permanentAudioValidator=Executors.newSingleThreadExecutor();
     // Offline models share one synthesis engine lock. Queue their work by playback
     // priority rather than occupying the network pool with threads waiting on it.
     private final ThreadPoolExecutor offlineGenerator=new ThreadPoolExecutor(1,1,0,TimeUnit.MILLISECONDS,new PriorityBlockingQueue<>());
@@ -394,9 +395,8 @@ public final class ReaderService extends Service {
         if(!isLocalAudioQueue()||targetIndex<0||targetIndex>=localAudioItems.size())return;
         PreparedAudioItem item=localAudioItems.get(targetIndex);
         try{
-            if(!item.file.isFile()||!looksLikeWav(item.file)||!item.sha256.equals(sha256File(item.file)))throw new java.io.IOException("离线音频 SHA-256 校验失败："+item.sha256.substring(0,12));
             handler.removeCallbacks(idleShutdown);++requestNo;discardPendingAudio();releasePlayer();deletePlayingAudio();
-            localAudioIndex=targetIndex;book="__prepared_audio__:"+localAudioQueueId;index=targetIndex;lang=item.language;text=item.sha256;playbackBookFile="";backgroundQueueEnabled=false;backgroundQueueLoading=false;paused=false;pausedByAudioFocus=false;playRequested=true;
+            localAudioIndex=targetIndex;book="__prepared_audio__:"+localAudioQueueId;index=targetIndex;lang=item.language;text=item.sha256;playbackBookFile="";backgroundQueueEnabled=false;backgroundQueueLoading=false;pausedByAudioFocus=false;playRequested=true;
         speed=playbackSpeeds.containsKey(lang)?playbackSpeeds.get(lang):1f;getSharedPreferences("reader_state",MODE_PRIVATE).edit().putBoolean("background_session_active",false).putBoolean("learning_audio_active",true).putBoolean("learning_audio_should_play",!paused).putString("learning_audio_queue_id",localAudioQueueId).putInt("learning_audio_index",localAudioIndex).putFloat("learning_audio_speed",speed).apply();keepAwake();startForeground(NOTIFICATION,notification("离线连续播放 · "+(targetIndex+1)+" / "+localAudioItems.size()));emit("loading",0,0,null);
             preparePlayer(item.file,requestNo);
         }catch(Exception error){fail("离线音频播放失败："+error.getMessage());}
@@ -635,6 +635,19 @@ public final class ReaderService extends Service {
     }
 
     private void preparePlayer(File file,int token){
+        if(isPermanentLearningAudio(file)){
+            permanentAudioValidator.execute(()->{
+                boolean valid=false;
+                try{valid=file.isFile()&&looksLikeWav(file)&&file.length()>0&&sha256File(file).equals(file.getName().replaceFirst("\\.wav$",""));}catch(Exception ignored){}
+                final boolean checked=valid;
+                handler.post(()->{if(token!=requestNo)return;if(!checked){handlePlayerFailure("离线永久音频损坏或哈希不符；文件已保留，可通过 USB 再次校验补传");return;}preparePlayerInternal(file,token);});
+            });
+            return;
+        }
+        preparePlayerInternal(file,token);
+    }
+
+    private void preparePlayerInternal(File file,int token){
         if(token!=requestNo){if(isTemporaryAudio(file))deleteFile(file);return;}
         try{
             MediaPlayer mp=new MediaPlayer();player=mp;audioFile=file;
@@ -893,7 +906,11 @@ public final class ReaderService extends Service {
     private void cancelJob(AudioJob job){job.cancelled=true;HttpURLConnection connection=job.connection;if(connection!=null)connection.disconnect();Future<?> task=job.task;if(task!=null){task.cancel(true);if(task instanceof OfflineTask)offlineGenerator.remove((OfflineTask)task);}job.result.completeExceptionally(new CancellationException("生成请求已取消"));}
     private void releasePlayer(){handler.removeCallbacks(ticker);if(player!=null){try{player.stop();}catch(Exception ignored){}try{player.release();}catch(Exception ignored){}player=null;}}
     private void deletePlayingAudio(){File current=audioFile;audioFile=null;if(isTemporaryAudio(current))deleteFile(current);}
-    private void invalidatePlayingAudio(){File current=audioFile;audioFile=null;deleteFile(current);}
+    private void invalidatePlayingAudio(){File current=audioFile;audioFile=null;if(isTemporaryAudio(current))deleteFile(current);}
+    private boolean isPermanentLearningAudio(File file){
+        if(file==null)return false;
+        try{File audioRoot=new File(new File(getFilesDir(),"learning-audio"),"audio").getCanonicalFile();return file.getCanonicalFile().toPath().startsWith(audioRoot.toPath());}catch(Exception ignored){return false;}
+    }
     private void deleteFile(File file){if(file!=null&&file.exists())try{file.delete();}catch(Exception ignored){}}
     private void deleteRecursively(File file){if(file==null||!file.exists())return;File[] children=file.listFiles();if(children!=null)for(File child:children)deleteRecursively(child);deleteFile(file);}
     private boolean looksLikeWav(File file){
@@ -1058,5 +1075,5 @@ public final class ReaderService extends Service {
         return builder.build();
     }
     private void updateNotification(String value){((NotificationManager)getSystemService(NOTIFICATION_SERVICE)).notify(NOTIFICATION,notification(value));}
-    @Override public void onDestroy(){++requestNo;handler.removeCallbacks(ticker);handler.removeCallbacks(idleShutdown);releasePlayer();deletePlayingAudio();clearPrefetch();generator.shutdownNow();offlineGenerator.shutdownNow();if(offlineSpeech!=null){OfflineSpeech speech=offlineSpeech;Thread releaseThread=new Thread(speech::release,"fishtts-model-release");releaseThread.setDaemon(true);releaseThread.start();}releaseWakeLock();abandonPlaybackAudioFocus();playbackBookLoader.shutdownNow();discardPendingAudio();if(mediaSession!=null){mediaSession.setActive(false);mediaSession.release();mediaSession=null;}super.onDestroy();}
+    @Override public void onDestroy(){++requestNo;handler.removeCallbacks(ticker);handler.removeCallbacks(idleShutdown);releasePlayer();deletePlayingAudio();clearPrefetch();generator.shutdownNow();offlineGenerator.shutdownNow();permanentAudioValidator.shutdownNow();if(offlineSpeech!=null){OfflineSpeech speech=offlineSpeech;Thread releaseThread=new Thread(speech::release,"fishtts-model-release");releaseThread.setDaemon(true);releaseThread.start();}releaseWakeLock();abandonPlaybackAudioFocus();playbackBookLoader.shutdownNow();discardPendingAudio();if(mediaSession!=null){mediaSession.setActive(false);mediaSession.release();mediaSession=null;}super.onDestroy();}
 }

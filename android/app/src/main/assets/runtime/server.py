@@ -6,6 +6,8 @@ from zoneinfo import ZoneInfo
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from pathlib import Path
+import os
+import wave
 from urllib.parse import parse_qs, urlparse
 from learning_asset_protocol import learning_root, list_packages, load_manifest, package_path
 
@@ -19,6 +21,7 @@ LEARNING_ROOT=learning_root(CONFIG.get("learning_root"))
 LEARNING_AUDIO_ROOT=ROOT.parent/"learning-audio"
 LEARNING_AUDIO_ID=re.compile(r"q-[0-9a-f]{28}\Z")
 LEARNING_AUDIO_SHA=re.compile(r"[0-9a-f]{64}\Z")
+_AUDIO_VALIDATION_LOCK=threading.Lock(); _AUDIO_VALIDATION_CACHE={}
 APK=Path(CONFIG.get("apk_path",""))
 LOCK=threading.RLock(); MLOCK=threading.Lock(); _manifest=None
 try: SHANGHAI=ZoneInfo("Asia/Shanghai")
@@ -55,15 +58,31 @@ def learning_audio_object_valid(sha,size=None):
                 block=stream.read(1024*1024)
                 if not block:break
                 digest.update(block)
-        return digest.hexdigest()==sha
+        return digest.hexdigest()==sha and learning_audio_wav_valid(path)
     except OSError:return False
+
+def learning_audio_wav_valid(path):
+    try:
+        with wave.open(str(path),"rb") as stream:
+            channels=stream.getnchannels(); width=stream.getsampwidth(); rate=stream.getframerate(); remaining=stream.getnframes()
+            if channels<1 or width not in (1,2,3,4) or rate<1 or remaining<1:return False
+            frame_bytes=channels*width
+            while remaining:
+                chunk=stream.readframes(min(remaining,65536))
+                if not chunk or len(chunk)%frame_bytes:return False
+                got=len(chunk)//frame_bytes
+                if got<1:return False
+                remaining-=got
+            return True
+    except (OSError,EOFError,wave.Error,ValueError):return False
 
 def learning_audio_object_present(sha,size=None):
     try:
         path=learning_audio_object(sha)
-        if path.is_symlink() or not path.is_file() or (size is not None and path.stat().st_size!=int(size)):return False
-        with path.open("rb") as stream:head=stream.read(12)
-        return len(head)==12 and head[:4]==b"RIFF" and head[8:12]==b"WAVE"
+        if path.is_symlink() or not path.is_file():return False
+        actual=path.stat()
+        if size is not None and actual.st_size!=int(size):return False
+        return learning_audio_object_valid(sha,actual.st_size)
     except (OSError,ValueError,TypeError):return False
 
 def learning_audio_queues(task_id=""):
@@ -768,7 +787,11 @@ class Handler(BaseHTTPRequestHandler):
             if p=="/api/offline-audio/queues":
                 self.sendj({"queues":learning_audio_queues(q.get("task_id",[""])[0])});return
             if p=="/api/offline-audio/has":
-                sha=q.get("sha256",[""])[0];self.sendj({"sha256":sha,"present":learning_audio_object_present(sha)});return
+                sha=q.get("sha256",[""])[0];raw_size=q.get("bytes",[""])[0]
+                expected=int(raw_size) if raw_size else None
+                path=learning_audio_object(sha);observed=path.stat().st_size if path.is_file() and not path.is_symlink() else 0
+                present=learning_audio_object_present(sha,expected)
+                self.sendj({"sha256":sha,"present":present,"validated":True,"bytes":observed,"status":"ok" if present else ("corrupt" if observed else "absent")});return
             if p.startswith("/api/offline-audio/queue/"):
                 path=learning_audio_queue(p.rsplit("/",1)[-1])
                 if path.is_symlink() or not path.is_file():raise KeyError("离线播放队列不存在")
@@ -934,9 +957,21 @@ class Handler(BaseHTTPRequestHandler):
             if not p.startswith("/api/offline-audio/object/"):self.send_error(404);return
             sha=p.rsplit("/",1)[-1];target=learning_audio_object(sha);size=int(self.headers.get("Content-Length","0"))
             if size<44 or size>100*1024*1024:raise ValueError("WAV 文件大小不在允许范围内")
-            raw=self.rfile.read(size)
-            if len(raw)!=size or hashlib.sha256(raw).hexdigest()!=sha or not raw.startswith(b"RIFF") or raw[8:12]!=b"WAVE":raise ValueError("WAV 内容或 SHA-256 校验失败")
-            target.parent.mkdir(parents=True,exist_ok=True);temporary=target.with_suffix(".part");temporary.write_bytes(raw);temporary.replace(target)
+            target.parent.mkdir(parents=True,exist_ok=True);digest=hashlib.sha256();read=0
+            fd,temp_name=tempfile.mkstemp(prefix=f".{sha}.",suffix=".part",dir=str(target.parent))
+            temporary=Path(temp_name)
+            try:
+                with os.fdopen(fd,"wb") as output:
+                    while read<size:
+                        block=self.rfile.read(min(1024*1024,size-read))
+                        if not block:raise ValueError("WAV 上传中断，未写入正式音频库")
+                        output.write(block);digest.update(block);read+=len(block)
+                    output.flush();os.fsync(output.fileno())
+                if digest.hexdigest()!=sha or not learning_audio_wav_valid(temporary):raise ValueError("WAV 内容或 SHA-256 校验失败")
+                if learning_audio_object_present(sha,size):temporary.unlink(missing_ok=True)
+                else:os.replace(temporary,target)
+            finally:
+                temporary.unlink(missing_ok=True)
             self.sendj({"ok":True,"sha256":sha,"bytes":size})
         except ValueError as error:self.sendj({"error":str(error)},400)
         except Exception as error:self.sendj({"error":str(error)},500)

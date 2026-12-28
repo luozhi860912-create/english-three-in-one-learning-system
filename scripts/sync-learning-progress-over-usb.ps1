@@ -1,3 +1,8 @@
+param(
+  [string[]]$AudioQueueId = @(),
+  [switch]$AllReadyAudio
+)
+
 $ErrorActionPreference = 'Stop'
 
 $projectRoot = Split-Path -Parent $PSScriptRoot
@@ -126,26 +131,60 @@ $phoneImport = Invoke-RestMethod -Method Post -Uri "$phoneApi/api/import" -Conte
 # PC audio remains outside Git and the phone stores it below its permanent learning-audio directory.
 $audioQueuesSynced = 0
 $audioObjectsSent = 0
+$audioFailures = [Collections.Generic.List[string]]::new()
+$phoneAudioSupported = $true
+try { $null = Invoke-RestMethod "$phoneApi/api/offline-audio/queues" -TimeoutSec 20 }
+catch { $phoneAudioSupported = $false; Write-Warning '手机版本暂不支持离线音频接口；本轮已完成的进度同步保留，音频未传输。' }
 $pcAudio = Invoke-RestMethod "$pcApi/api/offline-audio/queues" -TimeoutSec 30
-foreach ($queueRef in @($pcAudio.queues)) {
-  if (-not $queueRef.ready -or -not $queueRef.queue_id) { continue }
+$readyQueues = @($pcAudio.queues | Where-Object { $_.ready -and $_.queue_id })
+$selectedIds = @($AudioQueueId | Where-Object { $_ } | Select-Object -Unique)
+if ($AllReadyAudio) { $selectedIds = @($readyQueues | ForEach-Object { [string]$_.queue_id }) }
+elseif ($selectedIds.Count -eq 0 -and $readyQueues.Count -gt 0) {
+  Write-Host '可同步的离线音频队列（默认不会全部复制到手机）：'
+  foreach ($entry in $readyQueues) { Write-Host ("{0} | {1} | {2} 项 | {3:N1} MB" -f $entry.queue_id,$entry.title,$entry.item_count,([double]$entry.total_bytes/1MB)) }
+  $answer = Read-Host '输入要同步的队列 ID（逗号分隔），或直接回车跳过音频'
+  if (-not [string]::IsNullOrWhiteSpace($answer)) { $selectedIds = @($answer.Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique) }
+}
+$selectedQueues = @($readyQueues | Where-Object { $selectedIds -contains [string]$_.queue_id })
+if ($selectedIds.Count -gt 0 -and $selectedQueues.Count -ne $selectedIds.Count) { Write-Warning '部分输入的队列 ID 不存在或尚未 ready，已忽略。' }
+if (-not $phoneAudioSupported) { $selectedQueues = @() }
+$uniqueObjects = @{}
+foreach ($queueRef in $selectedQueues) {
   $queue = Invoke-RestMethod "$pcApi/api/offline-audio/queue/$($queueRef.queue_id)" -TimeoutSec 60
+  foreach ($audioItem in @($queue.items)) { $sha=[string]$audioItem.audio_sha256; if ($sha -match '^[0-9a-f]{64}$' -and -not $uniqueObjects.ContainsKey($sha)) { $uniqueObjects[$sha]=[int64]$audioItem.bytes } }
+}
+$uniqueBytes = [int64]0; foreach ($bytes in $uniqueObjects.Values) { $uniqueBytes += [int64]$bytes }
+Write-Host ("准备同步 {0} 个队列、{1} 个去重音频对象，最多 {2:N1} MB。" -f $selectedQueues.Count,$uniqueObjects.Count,([double]$uniqueBytes/1MB))
+foreach ($queueRef in $selectedQueues) {
+  $queue = Invoke-RestMethod "$pcApi/api/offline-audio/queue/$($queueRef.queue_id)" -TimeoutSec 60
+  $queueFailed = $false
   foreach ($audioItem in @($queue.items)) {
     $sha = [string]$audioItem.audio_sha256
     if ($sha -notmatch '^[0-9a-f]{64}$') { throw "离线队列中出现无效 SHA-256：$($queueRef.queue_id)" }
-    $present = Invoke-RestMethod "$phoneApi/api/offline-audio/has?sha256=$sha" -TimeoutSec 20
-    if ($present.present) { continue }
-    $tempAudio = [IO.Path]::Combine([IO.Path]::GetTempPath(), "english-three-in-one-$sha.wav")
     try {
-      Invoke-WebRequest "$pcApi/api/offline-audio/object/$sha" -OutFile $tempAudio -TimeoutSec 180
-      Invoke-WebRequest -Method Put -Uri "$phoneApi/api/offline-audio/object/$sha" -InFile $tempAudio -ContentType 'audio/wav' -TimeoutSec 180 | Out-Null
-      $audioObjectsSent++
+      $bytes = [int64]$audioItem.bytes
+      $present = Invoke-RestMethod "$phoneApi/api/offline-audio/has?sha256=$sha&bytes=$bytes" -TimeoutSec 120
+      if (-not $present.present) {
+        $tempAudio = [IO.Path]::Combine([IO.Path]::GetTempPath(), "english-three-in-one-$sha.wav")
+        try {
+          Invoke-WebRequest "$pcApi/api/offline-audio/object/$sha" -OutFile $tempAudio -TimeoutSec 180
+          if ((Get-Item -LiteralPath $tempAudio).Length -ne $bytes) { throw '电脑端对象长度与队列清单不一致。' }
+          Invoke-WebRequest -Method Put -Uri "$phoneApi/api/offline-audio/object/$sha" -InFile $tempAudio -ContentType 'audio/wav' -TimeoutSec 180 | Out-Null
+          $audioObjectsSent++
+        }
+        finally { Remove-Item -LiteralPath $tempAudio -Force -ErrorAction SilentlyContinue }
+        $present = Invoke-RestMethod "$phoneApi/api/offline-audio/has?sha256=$sha&bytes=$bytes" -TimeoutSec 120
+        if (-not $present.present) { throw '手机复核哈希失败，队列不会导入。' }
+      }
     }
-    finally { Remove-Item -LiteralPath $tempAudio -Force -ErrorAction SilentlyContinue }
+    catch { $audioFailures.Add(("{0}: {1}" -f $queueRef.queue_id,$_.Exception.Message)); $queueFailed=$true; break }
   }
-  $queueJson = ConvertTo-Json -InputObject $queue -Depth 100 -Compress
-  Invoke-RestMethod -Method Post -Uri "$phoneApi/api/offline-audio/queue-import" -ContentType 'application/json; charset=utf-8' -Body $queueJson -TimeoutSec 180 | Out-Null
-  $audioQueuesSynced++
+  if ($queueFailed) { Write-Warning "队列 $($queueRef.queue_id) 有对象传输失败；下次重跑会复核并补传。"; continue }
+  try {
+    $queueJson = ConvertTo-Json -InputObject $queue -Depth 100 -Compress
+    Invoke-RestMethod -Method Post -Uri "$phoneApi/api/offline-audio/queue-import" -ContentType 'application/json; charset=utf-8' -Body $queueJson -TimeoutSec 180 | Out-Null
+    $audioQueuesSynced++
+  } catch { $audioFailures.Add(("{0}: 导入失败，{1}" -f $queueRef.queue_id,$_.Exception.Message)); Write-Warning "队列 $($queueRef.queue_id) 导入失败；已传对象保留，下次可重试。" }
 }
 
 foreach ($targetApi in @($pcApi,$phoneApi)) {
@@ -168,5 +207,6 @@ Write-Host 'USB 双端同步完成。'
 Write-Host "备份目录：$backupDir"
 Write-Host "评级事件并集：$(@($merged.events).Count)；文章任务：$(@($merged.study_packs).Count)；词库任务：$(@($merged.vocabulary_tasks).Count)"
 Write-Host "离线音频队列：$audioQueuesSynced 个；本次新增 WAV：$audioObjectsSent 个（只增量传输）。"
+if ($audioFailures.Count -gt 0) { Write-Warning ("音频有 {0} 项失败；进度同步已完成。请按队列提示重试。" -f $audioFailures.Count) }
 Write-Host "手机与电脑统计一致：单词 $($pcAfter.stats.tracked_words)，文章学习包 $($pcAfter.stats.packs)。"
 Write-Host '同步只走 USB/本机端口，不使用互联网。'
