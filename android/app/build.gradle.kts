@@ -33,6 +33,15 @@ android {
             resValue("string", "app_name", "英语三合一·无缝播放")
         }
     }
+    buildTypes {
+        create("parallel") {
+            initWith(getByName("debug"))
+            applicationIdSuffix = ".parallel"
+            versionNameSuffix = "-parallel"
+            matchingFallbacks += listOf("debug")
+            resValue("string", "app_name", "英语三合一学习系统·新版")
+        }
+    }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17

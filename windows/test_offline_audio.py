@@ -20,6 +20,13 @@ def wave_bytes(marker: int) -> bytes:
 
 
 class OfflineAudioTests(unittest.TestCase):
+    def test_recover_creates_missing_audio_root_parents(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "not-yet-created" / "offline-audio"
+            manager = OfflineAudioManager(root, lambda *_: wave_bytes(0))
+            manager.recover()
+            self.assertTrue((root / "local_db" / "audio_jobs").is_dir())
+
     def test_preparation_is_content_addressed_and_idempotent(self):
         with tempfile.TemporaryDirectory() as directory:
             calls = []

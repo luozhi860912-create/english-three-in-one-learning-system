@@ -82,13 +82,21 @@ class OfflineAudioManager:
             relative = candidate.relative_to(self.root)
         except ValueError as error:
             raise ValueError("离线音频路径超出素材库") from error
+        if not self.root.exists():
+            self.root.mkdir(parents=True, exist_ok=True)
+        root_info = self.root.lstat()
+        if not stat.S_ISDIR(root_info.st_mode) or stat.S_ISLNK(root_info.st_mode) or getattr(root_info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400):
+            raise ValueError("离线音频素材库根目录不能是链接或非目录")
         cursor = self.root
         for part in relative.parts:
             cursor = cursor / part
             if not cursor.exists():
-                cursor.mkdir()
+                try:
+                    cursor.mkdir()
+                except FileExistsError:
+                    pass
             info = cursor.lstat()
-            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400):
+            if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400):
                 raise ValueError("离线音频目录不能包含符号链接或 junction")
         resolved = candidate.resolve()
         if resolved != candidate:

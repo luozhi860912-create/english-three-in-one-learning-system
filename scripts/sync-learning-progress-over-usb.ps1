@@ -1,6 +1,7 @@
 param(
   [string[]]$AudioQueueId = @(),
-  [switch]$AllReadyAudio
+  [switch]$AllReadyAudio,
+  [string]$TargetPackage = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -8,7 +9,7 @@ $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
 $adbCommand = Get-Command adb.exe -ErrorAction SilentlyContinue
 $adb = if ($adbCommand) { $adbCommand.Source } else { 'C:\Users\bxyxg\AppData\Local\Android\Sdk\platform-tools\adb.exe' }
-$phonePackageCandidates = @('com.bxyxg.englishthreeinone', 'com.bxyxg.englishthreeinone.seamless')
+$phonePackageCandidates = @('com.bxyxg.englishthreeinone', 'com.bxyxg.englishthreeinone.seamless', 'com.bxyxg.englishthreeinone.seamless.parallel')
 $pcApi = 'http://127.0.0.1:8790'
 $phoneApi = 'http://127.0.0.1:18791'
 
@@ -66,15 +67,22 @@ $deviceLines = @(& $adb devices)
 $readyDevices = @($deviceLines | Where-Object { $_ -match '^\S+\s+device$' })
 if ($readyDevices.Count -ne 1) { throw '请只连接一台手机，并在手机上允许 USB 调试。' }
 $serial = ($readyDevices[0] -split '\s+')[0]
-$installedPackages = @(
-  foreach ($candidate in $phonePackageCandidates) {
-    $packagePaths = @(& $adb -s $serial shell pm path $candidate)
-    if ($packagePaths -match 'package:') { $candidate }
-  }
-)
-if ($installedPackages.Count -eq 0) { throw "没有检测到英语三合一学习应用（候选包名：$($phonePackageCandidates -join ', ')）。" }
-if ($installedPackages.Count -gt 1) { throw "检测到多个英语三合一包名：$($installedPackages -join ', ')。为避免同步到错误应用，请先确认只保留一个已安装版本。" }
-$phonePackage = $installedPackages[0]
+if (-not [string]::IsNullOrWhiteSpace($TargetPackage)) {
+  if ($phonePackageCandidates -notcontains $TargetPackage) { throw "指定的目标包名不受支持：$TargetPackage" }
+  $targetPaths = @(& $adb -s $serial shell pm path $TargetPackage)
+  if ($targetPaths -notmatch 'package:') { throw "手机未安装指定目标包：$TargetPackage" }
+  $phonePackage = $TargetPackage
+} else {
+  $installedPackages = @(
+    foreach ($candidate in $phonePackageCandidates) {
+      $packagePaths = @(& $adb -s $serial shell pm path $candidate)
+      if ($packagePaths -match 'package:') { $candidate }
+    }
+  )
+  if ($installedPackages.Count -eq 0) { throw "没有检测到英语三合一学习应用（候选包名：$($phonePackageCandidates -join ', ')）。" }
+  if ($installedPackages.Count -gt 1) { throw "检测到多个英语三合一包名；请用 -TargetPackage 明确指定同步目标。" }
+  $phonePackage = $installedPackages[0]
+}
 & $adb -s $serial shell monkey -p $phonePackage 1 | Out-Null
 if ($LASTEXITCODE -ne 0) { throw '启动手机学习应用失败。' }
 & $adb -s $serial forward --remove tcp:18791 2>$null | Out-Null
