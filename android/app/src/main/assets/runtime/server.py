@@ -1,15 +1,14 @@
 from __future__ import annotations
-import base64, hashlib, json, re, shutil, sqlite3, subprocess, tempfile, threading, traceback, unicodedata, uuid, zipfile
+import base64, hashlib, json, re, shutil, sqlite3, subprocess, tempfile, threading, unicodedata, uuid, zipfile
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from pathlib import Path
-import os
-import wave
 from urllib.parse import parse_qs, urlparse
-from learning_asset_protocol import learning_root, list_packages, load_manifest, package_path
+from learning_asset_protocol import learning_root, list_packages, load_manifest, package_path, sha256_file
+from offline_audio import OfflineAudioManager
 
 ROOT=Path(__file__).resolve().parent
 CONFIG=json.loads((ROOT/"config.json").read_text(encoding="utf-8"))
@@ -18,11 +17,6 @@ DB=DATA/"learning.sqlite3"; PORT=int(CONFIG.get("port",8790))
 SOURCE=Path(CONFIG.get("word_database","")); MANIFEST=Path(CONFIG.get("fish_manifest",""))
 FISH_ROOT=Path(CONFIG.get("fish_source_root",""))
 LEARNING_ROOT=learning_root(CONFIG.get("learning_root"))
-LEARNING_AUDIO_ROOT=ROOT.parent/"learning-audio"
-LEARNING_AUDIO_ID=re.compile(r"q-[0-9a-f]{28}\Z")
-LEARNING_AUDIO_SHA=re.compile(r"[0-9a-f]{64}\Z")
-_AUDIO_VALIDATION_LOCK=threading.Lock(); _AUDIO_VALIDATION_CACHE={}
-APK=Path(CONFIG.get("apk_path",""))
 LOCK=threading.RLock(); MLOCK=threading.Lock(); _manifest=None
 try: SHANGHAI=ZoneInfo("Asia/Shanghai")
 except Exception: SHANGHAI=timezone(timedelta(hours=8))
@@ -38,68 +32,6 @@ def local():
 def ro():
     if not SOURCE.is_file(): raise FileNotFoundError(f"词库数据库未找到：{SOURCE}")
     c=sqlite3.connect(SOURCE.resolve().as_uri()+"?mode=ro",uri=True,timeout=30); c.row_factory=sqlite3.Row; return c
-
-def learning_audio_object(sha):
-    if not LEARNING_AUDIO_SHA.fullmatch(str(sha)):raise ValueError("离线音频 SHA-256 不正确")
-    return LEARNING_AUDIO_ROOT/"audio"/(str(sha)+".wav")
-
-def learning_audio_queue(queue_id):
-    if not LEARNING_AUDIO_ID.fullmatch(str(queue_id)):raise ValueError("离线播放队列 ID 不正确")
-    return LEARNING_AUDIO_ROOT/"queues"/str(queue_id)/"queue.json"
-
-def learning_audio_object_valid(sha,size=None):
-    path=learning_audio_object(sha)
-    if path.is_symlink() or not path.is_file():return False
-    if size is not None and path.stat().st_size!=int(size):return False
-    digest=hashlib.sha256()
-    try:
-        with path.open("rb") as stream:
-            while True:
-                block=stream.read(1024*1024)
-                if not block:break
-                digest.update(block)
-        return digest.hexdigest()==sha and learning_audio_wav_valid(path)
-    except OSError:return False
-
-def learning_audio_wav_valid(path):
-    try:
-        with wave.open(str(path),"rb") as stream:
-            channels=stream.getnchannels(); width=stream.getsampwidth(); rate=stream.getframerate(); remaining=stream.getnframes()
-            if channels<1 or width not in (1,2,3,4) or rate<1 or remaining<1:return False
-            frame_bytes=channels*width
-            while remaining:
-                chunk=stream.readframes(min(remaining,65536))
-                if not chunk or len(chunk)%frame_bytes:return False
-                got=len(chunk)//frame_bytes
-                if got<1:return False
-                remaining-=got
-            return True
-    except (OSError,EOFError,wave.Error,ValueError):return False
-
-def learning_audio_object_present(sha,size=None):
-    try:
-        path=learning_audio_object(sha)
-        if path.is_symlink() or not path.is_file():return False
-        actual=path.stat()
-        if size is not None and actual.st_size!=int(size):return False
-        return learning_audio_object_valid(sha,actual.st_size)
-    except (OSError,ValueError,TypeError):return False
-
-def learning_audio_queues(task_id=""):
-    root=LEARNING_AUDIO_ROOT/"queues"; result=[]
-    if not root.is_dir():return result
-    for path in root.glob("q-*/queue.json"):
-        try:
-            if path.is_symlink():continue
-            item=json.loads(path.read_text(encoding="utf-8"));queue_id=str(item.get("queue_id") or "")
-            if not LEARNING_AUDIO_ID.fullmatch(queue_id) or item.get("ready") is not True:continue
-            if task_id and str(item.get("task_id"))!=task_id:continue
-            items=item.get("items")
-            if not isinstance(items,list) or not items or len(items)>20000:continue
-            ready=all(learning_audio_object_present(str(x.get("audio_sha256") or ""),int(x.get("bytes",0) or 0)) for x in items)
-            result.append({"queue_id":queue_id,"task_kind":item.get("task_kind"),"task_id":item.get("task_id"),"title":item.get("title"),"item_count":len(items),"total_bytes":int(item.get("total_bytes",0) or 0),"ready":ready})
-        except (OSError,ValueError,TypeError):continue
-    return sorted(result,key=lambda x:x.get("title") or "")
 
 def init():
     with LOCK,local() as c:
@@ -120,6 +52,7 @@ def init():
         CREATE TABLE IF NOT EXISTS spelling_attempts(attempt_id TEXT PRIMARY KEY,session_id TEXT NOT NULL,word_key TEXT NOT NULL,mode TEXT NOT NULL,typed TEXT NOT NULL,error_count INTEGER NOT NULL,hint_used INTEGER NOT NULL,answer_revealed INTEGER NOT NULL,created_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS playback_progress(pack_id TEXT NOT NULL REFERENCES study_packs ON DELETE CASCADE,article_id TEXT NOT NULL,unit_index INTEGER NOT NULL DEFAULT 0,mode TEXT NOT NULL,updated_at TEXT NOT NULL,PRIMARY KEY(pack_id,article_id));
         CREATE TABLE IF NOT EXISTS article_listen_progress(article_id TEXT PRIMARY KEY,unit_index INTEGER NOT NULL DEFAULT 0,mode TEXT NOT NULL DEFAULT 'zh-en',completed INTEGER NOT NULL DEFAULT 0,updated_at TEXT NOT NULL,filter TEXT NOT NULL DEFAULT 'all',include_untested INTEGER NOT NULL DEFAULT 0,pre_read_combos_json TEXT NOT NULL DEFAULT '[]');
+        CREATE TABLE IF NOT EXISTS article_reader_progress(article_id TEXT PRIMARY KEY,unit_index INTEGER NOT NULL DEFAULT 0,mode TEXT NOT NULL DEFAULT 'zh-en',updated_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS sentence_flags(flag_id TEXT PRIMARY KEY,pack_id TEXT NOT NULL,article_id TEXT NOT NULL,unit_index INTEGER NOT NULL,reason TEXT NOT NULL,created_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS legacy_evidence(source TEXT NOT NULL,word_key TEXT NOT NULL,detail_json TEXT NOT NULL,imported_at TEXT NOT NULL,PRIMARY KEY(source,word_key));
         CREATE TABLE IF NOT EXISTS review_due_snapshots(event_uuid TEXT PRIMARY KEY,before_due_at TEXT,after_due_at TEXT);
@@ -188,8 +121,7 @@ def manifest():
             p=str(x.get("sourcePath") or x.get("archivePath") or "").replace("\\","/")
             if not p:continue
             parts=p.split("/")
-            archive=str(x.get("archivePath") or x.get("sourcePath") or p).replace("\\","/")
-            out.append({"id":hashlib.sha256(p.encode("utf-8")).hexdigest()[:24],"path":p,"archive_path":archive,"title":Path(parts[-1]).stem,"category":parts[0] if len(parts)>1 else "未分类","size":int(x.get("size") or 0)})
+            out.append({"id":hashlib.sha256(p.encode("utf-8")).hexdigest()[:24],"path":p,"title":Path(parts[-1]).stem,"category":parts[0] if len(parts)>1 else "未分类","size":int(x.get("size") or 0)})
         _manifest=out
     return _manifest
 
@@ -225,35 +157,28 @@ def valid_pre_read_combos(value):
 def read_article(aid):
     meta=article_meta(aid)
     if not meta:raise KeyError("找不到这篇文章")
-    p=(FISH_ROOT/Path(*meta["path"].split("/"))).resolve()
-    try:p.relative_to(FISH_ROOT.resolve())
-    except ValueError:raise ValueError("文章路径超出原书库目录")
-    if not p.is_file():
-        embedded_hash=hashlib.sha256(("output/"+meta["path"]).encode("utf-8")).hexdigest()
-        embedded=(FISH_ROOT/".embedded"/embedded_hash[:2]/(embedded_hash+".txt")).resolve()
-        try:embedded.relative_to(FISH_ROOT.resolve())
+    relative=str(meta["path"] or "").replace("\\","/")
+    parts=relative.split("/")
+    if not relative or any(part in ("",".","..") for part in parts):raise ValueError("文章路径无效")
+    root=FISH_ROOT.resolve()
+    p=None
+    for candidate in (root/Path(*parts),root/"output"/Path(*parts)):
+        resolved=candidate.resolve()
+        try:resolved.relative_to(root)
+        except ValueError:continue
+        if resolved.is_file():p=resolved;break
+    if p is None:
+        embedded_id="output/"+relative
+        digest=hashlib.sha256(embedded_id.encode("utf-8")).hexdigest()
+        candidate=(root/".embedded"/digest[:2]/(digest+".txt")).resolve()
+        try:candidate.relative_to(root)
         except ValueError:raise ValueError("文章路径超出原书库目录")
-        if embedded.is_file():p=embedded
-    if p.is_file():
-        raw=p.read_bytes()
-    else:
-        archive_path=str(meta.get("archive_path") or meta["path"]).replace("\\","/")
-        archive_parts=archive_path.split("/")
-        if archive_path.startswith("/") or any(part in ("",".","..") for part in archive_parts):
-            raise ValueError("APK 内文章路径无效")
-        if not APK.is_file():
-            raise FileNotFoundError("文章未导入，且无法读取 APK 内置书库")
-        archive_name="assets/bundled_output/"+archive_path
-        try:
-            with zipfile.ZipFile(APK,"r") as package:
-                try:raw=package.read(archive_name)
-                except KeyError:
-                    # Some Windows APK builds retain UTF-8 bytes without the ZIP UTF-8 flag.
-                    # Python then exposes those names as CP437; Android AssetManager uses
-                    # the original byte sequence, so try that equivalent spelling as well.
-                    raw=package.read(archive_name.encode("utf-8").decode("cp437"))
-        except Exception as error:
-            raise FileNotFoundError("无法从 APK 读取文章："+str(meta.get("title") or aid)) from error
+        try:stored_id=Path(str(candidate)+".path").read_text(encoding="utf-8").strip()
+        except OSError:stored_id=""
+        if stored_id==embedded_id and candidate.is_file():p=candidate
+    if p is None:raise FileNotFoundError("原书库文章不存在，且 APK 内置文章尚未恢复："+relative)
+    if not p.is_file():raise FileNotFoundError("原书库文章不存在："+str(p))
+    raw=p.read_bytes()
     try:t=raw.decode("utf-8-sig")
     except UnicodeDecodeError:t=raw.decode("gb18030",errors="replace")
     with LOCK,local() as c: progress=c.execute("SELECT unit_index,mode,completed,updated_at,filter,include_untested,pre_read_combos_json FROM article_listen_progress WHERE article_id=?",(aid,)).fetchone()
@@ -275,6 +200,28 @@ def save_article_listen_progress(d):
     stamp=now()
     with LOCK,local() as c:c.execute("INSERT INTO article_listen_progress(article_id,unit_index,mode,completed,updated_at,filter,include_untested,pre_read_combos_json) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(article_id) DO UPDATE SET unit_index=excluded.unit_index,mode=excluded.mode,completed=excluded.completed,updated_at=excluded.updated_at,filter=excluded.filter,include_untested=excluded.include_untested,pre_read_combos_json=excluded.pre_read_combos_json",(aid,unit,mode,completed,stamp,level_filter,include_untested,pre_read_json))
     return {"ok":True,"article_id":aid,"unit_index":unit,"mode":mode,"filter":level_filter,"include_untested":bool(include_untested),"pre_read_combos":pre_read_combos,"completed":bool(completed),"updated_at":stamp}
+
+def read_article_reader_progress(aid):
+    aid=str(aid or "").strip()
+    if not article_meta(aid):raise KeyError("找不到这篇文章")
+    with LOCK,local() as c:row=c.execute("SELECT article_id,unit_index,mode,updated_at FROM article_reader_progress WHERE article_id=?",(aid,)).fetchone()
+    return {"position":dict(row) if row else None}
+
+def save_article_reader_progress(d):
+    aid=str(d.get("article_id") or "").strip()
+    if not article_meta(aid):raise KeyError("找不到这篇文章")
+    mode=str(d.get("mode") or "zh-en")
+    if mode not in ("zh-en","en","zh"):raise ValueError("阅读器配音模式不正确")
+    try:unit=max(0,min(300000,int(d.get("unit_index",0))))
+    except (TypeError,ValueError):raise ValueError("阅读位置不正确")
+    raw_stamp=str(d.get("updated_at") or "")
+    try:
+        parsed=datetime.fromisoformat(raw_stamp.replace("Z","+00:00"))
+        if parsed.tzinfo is None:parsed=parsed.replace(tzinfo=SHANGHAI)
+        stamp=parsed.astimezone(SHANGHAI).isoformat(timespec="milliseconds")
+    except (TypeError,ValueError):stamp=now()
+    with LOCK,local() as c:c.execute("INSERT INTO article_reader_progress(article_id,unit_index,mode,updated_at) VALUES(?,?,?,?) ON CONFLICT(article_id) DO UPDATE SET unit_index=excluded.unit_index,mode=excluded.mode,updated_at=excluded.updated_at",(aid,unit,mode,stamp))
+    return {"ok":True,"position":{"article_id":aid,"unit_index":unit,"mode":mode,"updated_at":stamp}}
 
 def states_for(keys):
     keys=list(dict.fromkeys(norm(x) for x in keys if norm(x))); result={}
@@ -430,17 +377,27 @@ def list_vocabulary_tasks():
     with LOCK,local() as c:
         return [dict(r) for r in c.execute("SELECT * FROM vocabulary_tasks ORDER BY created_at DESC")]
 
-def vocabulary_task_contexts(task_id,word):
-    task=get_vocabulary_task(task_id);key=norm(word)
+def vocabulary_task_contexts(task_id,word,page=0,limit=6):
+    task=get_vocabulary_task(task_id);key=norm(word);page=max(0,int(page));limit=max(1,min(12,int(limit)));offset=page*limit
     with LOCK,local() as c:
-        rows=c.execute("""SELECT DISTINCT o.article_id,a.title,o.unit_index,o.ordinal,o.start_utf16,o.end_utf16,o.surface,a.units_json
-            FROM word_occurrences o JOIN pack_articles a ON a.pack_id=o.pack_id AND a.article_id=o.article_id
-            WHERE o.word_key=? ORDER BY a.title,o.unit_index,o.ordinal""",(key,)).fetchall()
-        out=[]
-        for x in rows:
-            u=json.loads(x["units_json"])[x["unit_index"]]
-            out.append({"article_id":x["article_id"],"title":x["title"],"unit_index":x["unit_index"],"unit_number":u.get("number",str(x["unit_index"]+1)),"occurrence":x["ordinal"]+1,"start":x["start_utf16"],"end":x["end_utf16"],"surface":x["surface"],"en":u.get("en",""),"zh":u.get("zh","")})
-    return {"task_id":task_id,"task_title":task["title"],"word":word,"contexts":out}
+        rows=c.execute("""WITH selected AS (
+                SELECT o.pack_id,o.article_id,o.unit_index,MIN(a.title) title FROM word_occurrences o
+                JOIN pack_articles a ON a.pack_id=o.pack_id AND a.article_id=o.article_id
+                WHERE o.word_key=? GROUP BY o.pack_id,o.article_id,o.unit_index ORDER BY title,o.pack_id,o.article_id,o.unit_index LIMIT ? OFFSET ?
+            )
+            SELECT o.pack_id,o.article_id,a.title,o.unit_index,o.ordinal,o.start_utf16,o.end_utf16,o.surface,a.units_json
+            FROM selected s JOIN word_occurrences o ON o.pack_id=s.pack_id AND o.article_id=s.article_id AND o.unit_index=s.unit_index
+            JOIN pack_articles a ON a.article_id=o.article_id AND a.pack_id=o.pack_id
+            WHERE o.word_key=? ORDER BY a.title,o.pack_id,o.article_id,o.unit_index,o.ordinal""",(key,limit+1,offset,key)).fetchall()
+    out=[];seen_units=set();has_more=False
+    for x in rows:
+        unit=(x["pack_id"],x["article_id"],x["unit_index"])
+        if unit not in seen_units:
+            if len(seen_units)>=limit:has_more=True;continue
+            seen_units.add(unit)
+        u=json.loads(x["units_json"])[x["unit_index"]]
+        out.append({"article_id":x["article_id"],"title":x["title"],"unit_index":x["unit_index"],"unit_number":u.get("number",str(x["unit_index"]+1)),"occurrence":x["ordinal"]+1,"start":x["start_utf16"],"end":x["end_utf16"],"surface":x["surface"],"en":u.get("en",""),"zh":u.get("zh","")})
+    return {"task_id":task_id,"task_title":task["title"],"word":word,"contexts":out,"page":page,"limit":limit,"total_units":None,"has_more":has_more}
 
 def get_pack(pid):
     with LOCK,local() as c:
@@ -463,18 +420,31 @@ def get_pack(pid):
         else:buckets["拼写待练"]+=1
     pack.update({"articles":arts,"words":ws,"buckets":buckets,"schedule":schedules});return pack
 
-def pack_contexts(pid,word):
-    k=norm(word)
+def pack_contexts(pid,word,page=0,limit=6):
+    k=norm(word);page=max(0,int(page));limit=max(1,min(12,int(limit)));offset=page*limit
     with LOCK,local() as c:
         if not c.execute("SELECT 1 FROM study_packs WHERE pack_id=?",(pid,)).fetchone():raise KeyError("学习包不存在")
         r=c.execute("SELECT surface,meaning FROM pack_words WHERE pack_id=? AND word_key=?",(pid,k)).fetchone()
         if not r:raise KeyError("这个词不在当前学习包")
-        rows=c.execute("SELECT o.article_id,a.title,o.unit_index,o.ordinal,o.start_utf16,o.end_utf16,o.surface,a.units_json FROM word_occurrences o JOIN pack_articles a ON a.pack_id=o.pack_id AND a.article_id=o.article_id WHERE o.pack_id=? AND o.word_key=? ORDER BY a.rowid,o.unit_index,o.ordinal",(pid,k)).fetchall()
-        out=[]
-        for x in rows:
-            u=json.loads(x["units_json"])[x["unit_index"]]
-            out.append({"article_id":x["article_id"],"title":x["title"],"unit_index":x["unit_index"],"unit_number":u.get("number",str(x["unit_index"]+1)),"occurrence":x["ordinal"]+1,"start":x["start_utf16"],"end":x["end_utf16"],"surface":x["surface"],"en":u.get("en",""),"zh":u.get("zh","")})
-    return {"word":r["surface"],"meaning":r["meaning"],"contexts":out}
+        rows=c.execute("""WITH selected AS (
+                SELECT a.article_id,o.unit_index,a.title,a.rowid article_order FROM word_occurrences o
+                JOIN pack_articles a ON a.pack_id=o.pack_id AND a.article_id=o.article_id
+                WHERE o.pack_id=? AND o.word_key=? GROUP BY a.article_id,o.unit_index
+                ORDER BY article_order,o.unit_index LIMIT ? OFFSET ?
+            )
+            SELECT o.article_id,a.title,o.unit_index,o.ordinal,o.start_utf16,o.end_utf16,o.surface,a.units_json
+            FROM selected s JOIN word_occurrences o ON o.pack_id=? AND o.article_id=s.article_id AND o.unit_index=s.unit_index
+            JOIN pack_articles a ON a.pack_id=o.pack_id AND a.article_id=o.article_id
+            WHERE o.word_key=? ORDER BY s.article_order,o.unit_index,o.ordinal""",(pid,k,limit+1,offset,pid,k)).fetchall()
+    out=[];seen_units=set();has_more=False
+    for x in rows:
+        unit=(x["article_id"],x["unit_index"])
+        if unit not in seen_units:
+            if len(seen_units)>=limit:has_more=True;continue
+            seen_units.add(unit)
+        u=json.loads(x["units_json"])[x["unit_index"]]
+        out.append({"article_id":x["article_id"],"title":x["title"],"unit_index":x["unit_index"],"unit_number":u.get("number",str(x["unit_index"]+1)),"occurrence":x["ordinal"]+1,"start":x["start_utf16"],"end":x["end_utf16"],"surface":x["surface"],"en":u.get("en",""),"zh":u.get("zh","")})
+    return {"word":r["surface"],"meaning":r["meaning"],"contexts":out,"page":page,"limit":limit,"total_units":None,"has_more":has_more}
 
 def schedule_pack(pid,role):
     if role not in ("today","tomorrow"):raise ValueError("学习日期类型不正确")
@@ -493,12 +463,12 @@ def save_session(d):
 
 def save_activity_session(d):
     sid=str(d.get("session_id") or "");scope=str(d.get("scope_key") or "");mode=str(d.get("mode") or "")
-    queue=d.get("queue") or [];state=d.get("state") or {};status=str(d.get("status") or "active")
+    has_queue="queue" in d;queue=d.get("queue") or [];state=d.get("state") or {};status=str(d.get("status") or "active")
     if not sid or len(sid)>120 or not scope or len(scope)>500 or not mode or len(mode)>300:raise ValueError("学习任务信息不完整")
-    if not isinstance(queue,list) or len(queue)>30000 or not isinstance(state,dict):raise ValueError("学习任务数据格式不正确")
+    if (has_queue and (not isinstance(queue,list) or len(queue)>30000)) or not isinstance(state,dict):raise ValueError("学习任务数据格式不正确")
     if status not in ("active","backlog","completed","replaced","abandoned"):raise ValueError("学习任务状态不正确")
     with LOCK,local() as c:
-        c.execute("INSERT INTO activity_sessions VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET cursor=excluded.cursor,queue_json=excluded.queue_json,state_json=excluded.state_json,status=excluded.status,updated_at=excluded.updated_at",(sid,scope,mode,max(0,int(d.get("cursor",0))),json.dumps(queue,ensure_ascii=False),json.dumps(state,ensure_ascii=False),status,now()))
+        c.execute("INSERT INTO activity_sessions VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET cursor=excluded.cursor,queue_json=CASE WHEN ? THEN excluded.queue_json ELSE activity_sessions.queue_json END,state_json=excluded.state_json,status=excluded.status,updated_at=excluded.updated_at",(sid,scope,mode,max(0,int(d.get("cursor",0))),json.dumps(queue if has_queue else [],ensure_ascii=False),json.dumps(state,ensure_ascii=False),status,now(),int(has_queue)))
     return {"ok":True,"session_id":sid}
 
 def activity_backlog(scope,mode):
@@ -633,6 +603,52 @@ def synthesize_windows_speech(text,lang,rate):
         try:output.unlink(missing_ok=True)
         except OSError:pass
 
+AUDIO_MANAGER=OfflineAudioManager(DATA/"offline_audio",synthesize_windows_speech)
+
+def build_offline_audio_items(payload):
+    if not isinstance(payload,dict):raise ValueError("离线音频请求格式不正确")
+    task_kind=str(payload.get("task_kind") or "")
+    task_id=str(payload.get("task_id") or "").strip()
+    if not task_id:raise ValueError("请先选择一个文章或词库任务")
+    items=[]
+    if task_kind=="article":
+        pack=get_pack(task_id); selected=str(payload.get("article_id") or "")
+        articles=[a for a in pack["articles"] if not selected or a["id"]==selected]
+        if selected and not articles:raise KeyError("所选文章不属于这个任务")
+        for article in articles:
+            for index,unit in enumerate(article["units"]):
+                unit_id=str(unit.get("unit_id") or f"u{index+1:06d}")
+                for language,text,kind in (("zh",unit.get("zh"),"sentence_zh"),("en",unit.get("en"),"sentence_en")):
+                    value=str(text or "").strip()
+                    if value:items.append({"item_id":f"{article['id']}:{unit_id}:{language}","unit_id":unit_id,"article_id":article["id"],"type":kind,"language":language,"text":value,"rate":payload.get("zh_rate" if language=="zh" else "en_rate",1.0)})
+    elif task_kind=="vocabulary":
+        task=get_vocabulary_task(task_id); limit=max(1,min(5000,int(payload.get("limit",100))))
+        dimension="S" if str(payload.get("dimension") or "L").upper()=="S" else "L"
+        level=str(payload.get("level") or "all")
+        if level not in {"all","0","1","2","3","4"}:raise ValueError("词库等级筛选不正确")
+        page=0; selected_words=[]
+        while len(selected_words)<limit:
+            result=words({"catalog":task["catalog_key"],"dim":dimension,"level":"all","sort":"source","page":page,"limit":100})
+            batch=result["items"]
+            if not batch:break
+            for entry in batch:
+                current=int(entry.get(dimension.lower()+"_level",0) or 0)
+                if level=="all" and current==1:continue
+                if level!="all" and current!=int(level):continue
+                selected_words.append(entry)
+                if len(selected_words)>=limit:break
+            page+=1
+            if not result.get("has_more"):break
+        for index,entry in enumerate(selected_words):
+            word=str(entry.get("word") or "").strip(); meaning=str(entry.get("meaning") or "").strip()
+            key=str(entry.get("entry_key") or word)
+            if word:items.append({"item_id":f"{key}:word","word_key":norm(word),"type":"word_en","language":"en","text":word,"rate":payload.get("en_rate",1.0)})
+            if meaning:items.append({"item_id":f"{key}:meaning","word_key":norm(word),"type":"word_zh","language":"zh","text":meaning,"rate":payload.get("zh_rate",1.0)})
+    else:raise ValueError("task_kind 只能是 article 或 vocabulary")
+    if not items:raise ValueError("当前筛选没有可以预生成的语音")
+    if len(items)>20_000:raise ValueError("本次生成项目超过 20,000 条；请分文章或缩小词库数量")
+    return items
+
 def export_data():
     with LOCK,local() as c:
         packs=[dict(r) for r in c.execute("SELECT * FROM study_packs ORDER BY created_at,pack_id")]
@@ -649,10 +665,11 @@ def export_data():
         attempts=[dict(r) for r in c.execute("SELECT * FROM spelling_attempts")]
         playback=[dict(r) for r in c.execute("SELECT * FROM playback_progress")]
         listen_progress=[dict(r) for r in c.execute("SELECT * FROM article_listen_progress")]
+        reader_progress=[dict(r) for r in c.execute("SELECT * FROM article_reader_progress")]
         flags=[dict(r) for r in c.execute("SELECT * FROM sentence_flags")]
         schedules=[dict(r) for r in c.execute("SELECT * FROM pack_schedule")]
         evidence=[dict(r) for r in c.execute("SELECT * FROM legacy_evidence")]
-    return {"format":"english-three-in-one-progress","schema_version":4,"exported_at":now(),"study_packs":packs,"vocabulary_tasks":vocabulary_tasks,"pack_articles":articles,"pack_words":pack_words,"word_occurrences":occurrences,"states":states,"events":events,"due_snapshots":due,"rating_requests":requests,"activity_sessions":sessions,"study_sessions":study,"spelling_attempts":attempts,"playback_progress":playback,"article_listen_progress":listen_progress,"sentence_flags":flags,"pack_schedule":schedules,"legacy_evidence":evidence}
+    return {"format":"english-three-in-one-progress","schema_version":4,"exported_at":now(),"study_packs":packs,"vocabulary_tasks":vocabulary_tasks,"pack_articles":articles,"pack_words":pack_words,"word_occurrences":occurrences,"states":states,"events":events,"due_snapshots":due,"rating_requests":requests,"activity_sessions":sessions,"study_sessions":study,"spelling_attempts":attempts,"playback_progress":playback,"article_listen_progress":listen_progress,"article_reader_progress":reader_progress,"sentence_flags":flags,"pack_schedule":schedules,"legacy_evidence":evidence}
 
 def import_data(data):
     if not isinstance(data,dict) or data.get("format")!="english-three-in-one-progress" or int(data.get("schema_version",0)) not in (1,2,3,4):raise ValueError("备份格式或版本不兼容")
@@ -727,6 +744,11 @@ def import_data(data):
             if aid not in article_ids or mode not in ("zh-en","en","zh","smart","bilingual","english") or (level_filter not in ("all","needs") and not re.fullmatch(r"[ls]:[0-4]",level_filter)):continue
             current=c.execute("SELECT updated_at FROM article_listen_progress WHERE article_id=?",(aid,)).fetchone()
             if not current or stamp>str(current[0]):c.execute("INSERT OR REPLACE INTO article_listen_progress(article_id,unit_index,mode,completed,updated_at,filter,include_untested,pre_read_combos_json) VALUES(?,?,?,?,?,?,?,?)",(aid,max(0,int(x.get("unit_index",0))),mode,int(bool(x.get("completed"))),stamp,level_filter,int(bool(x.get("include_untested"))),pre_read_json))
+        for x in data.get("article_reader_progress",[]):
+            aid=str(x.get("article_id") or "");mode=str(x.get("mode") or "zh-en");stamp=str(x.get("updated_at") or now())
+            if aid not in article_ids or mode not in ("zh-en","en","zh"):continue
+            current=c.execute("SELECT updated_at FROM article_reader_progress WHERE article_id=?",(aid,)).fetchone()
+            if not current or stamp>str(current[0]):c.execute("INSERT OR REPLACE INTO article_reader_progress VALUES(?,?,?,?)",(aid,max(0,min(300000,int(x.get("unit_index",0)))),mode,stamp))
         for x in data.get("sentence_flags",[]):
             if x.get("flag_id") and c.execute("SELECT 1 FROM pack_articles WHERE pack_id=? AND article_id=?",(x.get("pack_id"),x.get("article_id"))).fetchone():c.execute("INSERT OR IGNORE INTO sentence_flags VALUES(?,?,?,?,?,?)",(x["flag_id"],x["pack_id"],x["article_id"],max(0,int(x.get("unit_index",0))),str(x.get("reason") or "难句"),str(x.get("created_at") or now())))
         for x in data.get("pack_schedule",[]):
@@ -782,22 +804,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.sendj({"ok":True,"app":"英语三合一学习系统","port":PORT,"word_source_ready":ok,"catalogs":nc,"entries":ne,"word_source_error":err,"fish_manifest_ready":bool(manifest()),"fish_articles":len(manifest()),"fish_source_ready":FISH_ROOT.is_dir(),"stats":stats()});return
             if p=="/api/catalogs":self.sendj(catalogs(q.get("q",[""])[0]));return
             if p=="/api/words":self.sendj(words({k:v[0] for k,v in q.items()}));return
-            if p=="/api/learning-assets":
-                self.sendj({"root":str(LEARNING_ROOT),"items":list_packages(LEARNING_ROOT,"ready",ready_only=True)});return
-            if p=="/api/offline-audio/queues":
-                self.sendj({"queues":learning_audio_queues(q.get("task_id",[""])[0])});return
-            if p=="/api/offline-audio/has":
-                sha=q.get("sha256",[""])[0];raw_size=q.get("bytes",[""])[0]
-                expected=int(raw_size) if raw_size else None
-                path=learning_audio_object(sha);observed=path.stat().st_size if path.is_file() and not path.is_symlink() else 0
-                present=learning_audio_object_present(sha,expected)
-                self.sendj({"sha256":sha,"present":present,"validated":True,"bytes":observed,"status":"ok" if present else ("corrupt" if observed else "absent")});return
-            if p.startswith("/api/offline-audio/queue/"):
-                path=learning_audio_queue(p.rsplit("/",1)[-1])
-                if path.is_symlink() or not path.is_file():raise KeyError("离线播放队列不存在")
-                self.sendj(json.loads(path.read_text(encoding="utf-8")));return
             if p=="/api/word":
                 k=norm(q.get("q",[""])[0]);self.sendj({"word_key":k,**dictionary([k]).get(k,{}),**states_for([k]).get(k,{})});return
+            if p=="/api/learning-assets":
+                items=list_packages(LEARNING_ROOT,"ready",ready_only=True)
+                self.sendj({"root":str(LEARNING_ROOT),"items":items});return
             if p=="/api/articles":
                 status=q.get("status",["unassigned"])[0]
                 if status not in ("all","completed","incomplete","unassigned"):raise ValueError("文章任务筛选条件不正确")
@@ -830,6 +841,8 @@ class Handler(BaseHTTPRequestHandler):
             if p.startswith("/api/listen-article/"):
                 aid=p.split("/",3)[3]
                 self.sendj(read_article(aid));return
+            if p=="/api/reader-progress":
+                self.sendj(read_article_reader_progress(q.get("article_id",[""])[0]));return
             if p=="/api/packs":
                 with LOCK,local() as c:
                     allp=[dict(x) for x in c.execute("SELECT * FROM study_packs ORDER BY created_at DESC")]
@@ -839,11 +852,11 @@ class Handler(BaseHTTPRequestHandler):
             if p.startswith("/api/vocab-task/") and p.endswith("/contexts"):
                 z=p.strip("/").split("/")
                 if len(z)!=4:raise ValueError("词库语境请求格式错误")
-                self.sendj(vocabulary_task_contexts(z[2],q.get("word",[""])[0]));return
+                self.sendj(vocabulary_task_contexts(z[2],q.get("word",[""])[0],q.get("page",["0"])[0],q.get("limit",["6"])[0]));return
             if p.startswith("/api/vocab-task/"):
                 self.sendj(get_vocabulary_task(p.split("/",3)[3]));return
             if p=="/api/pack-contexts":
-                self.sendj(pack_contexts(q.get("pack_id",[""])[0],q.get("word",[""])[0]));return
+                self.sendj(pack_contexts(q.get("pack_id",[""])[0],q.get("word",[""])[0],q.get("page",["0"])[0],q.get("limit",["6"])[0]));return
             if p=="/api/session":
                 pid=q.get("pack_id",[""])[0];mode=q.get("mode",["joint"])[0]
                 with LOCK,local() as c:r=c.execute("SELECT * FROM study_sessions WHERE pack_id=? AND mode=? AND status IN ('backlog','active') ORDER BY updated_at DESC LIMIT 1",(pid,mode)).fetchone()
@@ -853,11 +866,23 @@ class Handler(BaseHTTPRequestHandler):
             if p.startswith("/api/pack/") and p.endswith("/contexts"):
                 z=p.strip("/").split("/")
                 if len(z)!=4:raise ValueError("语境请求格式错误")
-                self.sendj(pack_contexts(z[2],q.get("word",[""])[0]));return
+                self.sendj(pack_contexts(z[2],q.get("word",[""])[0],q.get("page",["0"])[0],q.get("limit",["6"])[0]));return
             if p.startswith("/api/pack/"):self.sendj(get_pack(p.split("/",3)[3]));return
             if p=="/api/stats":self.sendj(stats());return
             if p=="/api/export":self.sendj(export_data());return
             if p=="/api/tts/status":self.sendj({"windows_fallback":bool(shutil.which("powershell.exe") and (ROOT/"windows_tts.ps1").is_file())});return
+            if p=="/api/offline-audio/queues":self.sendj({"queues":AUDIO_MANAGER.list_queues(q.get("task_id",[""])[0])});return
+            if p=="/api/offline-audio/jobs":self.sendj({"jobs":AUDIO_MANAGER.list_jobs(q.get("task_id",[""])[0])});return
+            if p.startswith("/api/offline-audio/jobs/"):
+                self.sendj(AUDIO_MANAGER.get_job(p.rsplit("/",1)[-1]));return
+            if p.startswith("/api/offline-audio/queue/"):
+                self.sendj(AUDIO_MANAGER.load_queue(p.rsplit("/",1)[-1]));return
+            if p.startswith("/api/offline-audio/object/"):
+                sha=p.rsplit("/",1)[-1];path=AUDIO_MANAGER._object_path(sha)
+                if not AUDIO_MANAGER._valid_object(sha):raise KeyError("离线音频文件不存在或校验失败")
+                size=path.stat().st_size;self.send_response(200);self.send_header("Content-Type","audio/wav");self.send_header("Content-Length",str(size));self.send_header("Cache-Control","no-store");self.end_headers()
+                with path.open("rb") as stream:shutil.copyfileobj(stream,self.wfile,1024*1024)
+                return
             if p=="/api/history":
                 k=norm(q.get("word",[""])[0])
                 with LOCK,local() as c: ev=[dict(x) for x in c.execute("SELECT * FROM review_events WHERE word_key=? ORDER BY created_at DESC LIMIT 20",(k,))]
@@ -878,17 +903,14 @@ class Handler(BaseHTTPRequestHandler):
             if p=="/api/tts":
                 d=self.jbody();audio=synthesize_windows_speech(d.get("text",""),d.get("lang","en"),d.get("rate",1))
                 self.send_response(200);self.send_header("Content-Type","audio/wav");self.send_header("Content-Length",str(len(audio)));self.send_header("Cache-Control","no-store");self.end_headers();self.wfile.write(audio);return
-            if p=="/api/offline-audio/queue-import":
-                queue=self.jbody();queue_id=str(queue.get("queue_id") or "");path=learning_audio_queue(queue_id);items=queue.get("items")
-                if queue.get("schema_version")!=1 or queue.get("ready") is not True or not isinstance(items,list) or not items or len(items)>20000:raise ValueError("离线音频清单格式不正确")
-                for item in items:
-                    sha=str(item.get("audio_sha256") or "");size=int(item.get("bytes",0) or 0)
-                    if item.get("language") not in ("en","zh") or size<44 or not learning_audio_object_valid(sha,size):raise ValueError("清单引用了缺失或无效的 WAV 音频")
-                    item["relative_path"]="audio/"+sha+".wav"
-                queue["item_count"]=len(items);queue["total_bytes"]=sum(int(item["bytes"]) for item in items)
-                path.parent.mkdir(parents=True,exist_ok=True);temporary=path.with_suffix(".part")
-                temporary.write_text(json.dumps(queue,ensure_ascii=False,indent=2),encoding="utf-8");temporary.replace(path)
-                self.sendj({"ok":True,"queue_id":queue_id,"item_count":len(items),"total_bytes":queue["total_bytes"]});return
+            if p=="/api/offline-audio/prepare":
+                d=self.jbody();items=build_offline_audio_items(d)
+                result=AUDIO_MANAGER.prepare({"task_kind":d.get("task_kind"),"task_id":d.get("task_id"),"article_id":d.get("article_id",""),"revision":d.get("revision","1"),"title":d.get("title","")},items)
+                self.sendj(result,202);return
+            if p.startswith("/api/offline-audio/job/") and p.endswith("/cancel"):
+                self.sendj(AUDIO_MANAGER.cancel(p.strip("/").split("/")[-2]));return
+            if p.startswith("/api/offline-audio/job/") and p.endswith("/retry"):
+                self.sendj(AUDIO_MANAGER.retry(p.strip("/").split("/")[-2]));return
             if p=="/api/word-lookup":
                 raw=self.jbody().get("words",[])
                 if not isinstance(raw,list):raise ValueError("词形列表格式不正确")
@@ -911,6 +933,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.sendj(save_activity_session(self.jbody()));return
             if p=="/api/listen-article-progress":
                 self.sendj(save_article_listen_progress(self.jbody()));return
+            if p=="/api/reader-progress":
+                self.sendj(save_article_reader_progress(self.jbody()));return
             if p=="/api/spelling-attempt":
                 d=self.jbody();aid=str(d.get("attempt_id") or uuid.uuid4())[:180]
                 with LOCK,local() as c:c.execute("INSERT OR IGNORE INTO spelling_attempts VALUES(?,?,?,?,?,?,?,?,?)",(aid,str(d.get("session_id") or ""),norm(d.get("word") or ""),str(d.get("mode") or "A"),str(d.get("typed") or "")[:160],max(0,int(d.get("error_count",0))),int(bool(d.get("hint_used"))),int(bool(d.get("answer_revealed"))),now()))
@@ -951,57 +975,36 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError,json.JSONDecodeError) as e:self.sendj({"error":str(e)},400)
         except Exception as e:self.sendj({"error":str(e)},500)
 
-    def do_PUT(self):
-        p=urlparse(self.path).path
+_ANDROID_SERVER = None
+_ANDROID_SERVER_THREAD = None
+_ANDROID_SERVER_START_LOCK = threading.Lock()
+
+def start_background_checked():
+    """Start the embedded Android HTTP service without blocking Chaquopy."""
+    global _ANDROID_SERVER, _ANDROID_SERVER_THREAD
+    with _ANDROID_SERVER_START_LOCK:
+        if _ANDROID_SERVER_THREAD is not None and _ANDROID_SERVER_THREAD.is_alive():
+            return ""
         try:
-            if not p.startswith("/api/offline-audio/object/"):self.send_error(404);return
-            sha=p.rsplit("/",1)[-1];target=learning_audio_object(sha);size=int(self.headers.get("Content-Length","0"))
-            if size<44 or size>100*1024*1024:raise ValueError("WAV 文件大小不在允许范围内")
-            target.parent.mkdir(parents=True,exist_ok=True);digest=hashlib.sha256();read=0
-            fd,temp_name=tempfile.mkstemp(prefix=f".{sha}.",suffix=".part",dir=str(target.parent))
-            temporary=Path(temp_name)
-            try:
-                with os.fdopen(fd,"wb") as output:
-                    while read<size:
-                        block=self.rfile.read(min(1024*1024,size-read))
-                        if not block:raise ValueError("WAV 上传中断，未写入正式音频库")
-                        output.write(block);digest.update(block);read+=len(block)
-                    output.flush();os.fsync(output.fileno())
-                if digest.hexdigest()!=sha or not learning_audio_wav_valid(temporary):raise ValueError("WAV 内容或 SHA-256 校验失败")
-                if learning_audio_object_present(sha,size):temporary.unlink(missing_ok=True)
-                else:os.replace(temporary,target)
-            finally:
-                temporary.unlink(missing_ok=True)
-            self.sendj({"ok":True,"sha256":sha,"bytes":size})
-        except ValueError as error:self.sendj({"error":str(error)},400)
-        except Exception as error:self.sendj({"error":str(error)},500)
+            init()
+            AUDIO_MANAGER.recover()
+            server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+            server.daemon_threads = True
+            thread = threading.Thread(target=server.serve_forever, name="english-learning-http", daemon=True)
+            _ANDROID_SERVER = server
+            _ANDROID_SERVER_THREAD = thread
+            thread.start()
+            return ""
+        except Exception as error:
+            _ANDROID_SERVER = None
+            _ANDROID_SERVER_THREAD = None
+            return f"{type(error).__name__}: {error}"
 
 def main():
-    init(); srv=ThreadingHTTPServer(("127.0.0.1",PORT),Handler)
+    init();AUDIO_MANAGER.recover();srv=ThreadingHTTPServer(("127.0.0.1",PORT),Handler)
     print(f"英语三合一学习系统已启动：http://127.0.0.1:{PORT}")
     print("仅监听本机；按 Ctrl+C 停止。")
     try:srv.serve_forever()
     except KeyboardInterrupt:print("\n系统已停止。")
     finally:srv.server_close()
-
-def start_background():
-    """Initialize the local API and serve it on a daemon thread for Android."""
-    init()
-    srv=ThreadingHTTPServer(("127.0.0.1",PORT),Handler)
-    thread=threading.Thread(target=srv.serve_forever,name="english-learning-http",daemon=True)
-    thread.start()
-    print(f"英语三合一学习系统已启动：http://127.0.0.1:{PORT}")
-    return srv
-
-def start_background_checked():
-    """Return the Python traceback to Android instead of losing its frame details."""
-    try:
-        start_background()
-        return ""
-    except BaseException:
-        details=traceback.format_exc()
-        try:(DATA/"android-startup-error.log").write_text(details,encoding="utf-8")
-        except BaseException:pass
-        return details
-
 if __name__=="__main__":main()

@@ -31,6 +31,7 @@ class AndroidRuntimeAudioIntegrityTests(unittest.TestCase):
         source = Path(__file__).parents[1] / "android" / "app" / "src" / "main" / "assets" / "runtime"
         shutil.copy2(source / "server.py", runtime / "server.py")
         shutil.copy2(source / "learning_asset_protocol.py", runtime / "learning_asset_protocol.py")
+        shutil.copy2(source / "offline_audio.py", runtime / "offline_audio.py")
         (runtime / "config.json").write_text(json.dumps({"port": 8790, "word_database": "", "fish_manifest": "", "fish_source_root": "", "learning_root": str(self.root / "packs")}), encoding="utf-8")
         spec = importlib.util.spec_from_file_location("test_android_runtime_server", runtime / "server.py")
         self.server_module = importlib.util.module_from_spec(spec)

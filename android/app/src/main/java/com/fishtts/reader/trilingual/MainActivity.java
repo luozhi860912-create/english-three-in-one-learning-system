@@ -94,6 +94,7 @@ public final class MainActivity extends Activity {
     private volatile List<String> bookRecordSnapshot = Collections.emptyList();
     private volatile Map<String, File> embeddedBookFiles = Collections.emptyMap();
     private volatile List<String> bundledBookIds = Collections.emptyList();
+    private volatile Map<String, JSONObject> bundledOutputBySource = Collections.emptyMap();
     private long bookSnapshotRevision = 0;
     private long libraryRevision = 0;
     private final Object dictionaryLock = new Object();
@@ -136,6 +137,17 @@ public final class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(playbackReceiver, new IntentFilter(ACTION_STATE), Context.RECEIVER_NOT_EXPORTED);
         else registerReceiver(playbackReceiver, new IntentFilter(ACTION_STATE));
         initializeLibrary();
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        WebView current = web;
+        if (current != null) {
+            current.onResume();
+            current.postDelayed(() -> {
+                if (current == web) current.evaluateJavascript("window.nativeAppResumed && window.nativeAppResumed()", null);
+            }, 250);
+        }
     }
 
     private void replaceReaderWebView() {
@@ -356,6 +368,7 @@ public final class MainActivity extends Activity {
             }
             copyAsset("runtime/server.py", new File(runtime, "server.py"), 0L, true);
             copyAsset("runtime/learning_asset_protocol.py", new File(runtime, "learning_asset_protocol.py"), 0L, true);
+            copyAsset("runtime/offline_audio.py", new File(runtime, "offline_audio.py"), 0L, true);
             copyAsset("runtime/web/index.html", new File(runtimeWeb, "index.html"), 0L, true);
             copyAsset("runtime/web/app.js", new File(runtimeWeb, "app.js"), 0L, true);
             copyAsset("runtime/web/styles.css", new File(runtimeWeb, "styles.css"), 0L, true);
@@ -505,6 +518,104 @@ public final class MainActivity extends Activity {
     private File embeddedBookFile(String id) {
         String digest = hash(id);
         return new File(new File(new File(booksDir, ".embedded"), digest.substring(0, 2)), digest + ".txt");
+    }
+
+    private Map<String, JSONObject> bundledOutputIndex() throws java.io.IOException {
+        Map<String, JSONObject> cached = bundledOutputBySource;
+        if (!cached.isEmpty()) return cached;
+        synchronized (bundleInstallLock) {
+            cached = bundledOutputBySource;
+            if (!cached.isEmpty()) return cached;
+            JSONObject manifest = readBundledOutputManifest();
+            JSONArray files = manifest.optJSONArray("files");
+            if (files == null || files.length() != manifest.optInt("books", 0))
+                throw new java.io.IOException("APK 内置书库清单不完整，请重新安装 APK");
+            HashMap<String, JSONObject> index = new HashMap<>(files.length() * 2);
+            for (int i = 0; i < files.length(); i++) {
+                JSONObject item = files.optJSONObject(i);
+                if (item == null) continue;
+                String source = item.optString("sourcePath", "");
+                String archive = item.optString("archivePath", "");
+                if (source.isEmpty() || archive.isEmpty() || !source.equals(safeBookPath(source))
+                        || !archive.equals(safeBookPath(archive)) || !source.toLowerCase(Locale.ROOT).endsWith(".txt")
+                        || !archive.toLowerCase(Locale.ROOT).endsWith(".txt")) continue;
+                index.put(source, item);
+            }
+            if (index.isEmpty()) throw new java.io.IOException("APK 内置书库清单没有可读取的文章");
+            bundledOutputBySource = Collections.unmodifiableMap(index);
+            return bundledOutputBySource;
+        }
+    }
+
+    private void ensureBundledArticle(String sourcePath) throws java.io.IOException {
+        String safeSource = safeBookPath(sourcePath);
+        if (safeSource == null || !safeSource.equals(sourcePath) || !safeSource.toLowerCase(Locale.ROOT).endsWith(".txt"))
+            throw new java.io.IOException("文章路径无效");
+        JSONObject item = bundledOutputIndex().get(safeSource);
+        if (item == null) throw new java.io.IOException("这篇文章不在当前 APK 内置书库中");
+        String id = "output/" + safeSource;
+        SharedPreferences preferences = getSharedPreferences(PREF, MODE_PRIVATE);
+        if (preferences.getBoolean("deleted_" + hash(id), false))
+            throw new java.io.IOException("这篇文章已从本机书库移除，请先重新导入文章");
+        String archivePath = item.optString("archivePath", "");
+        String expectedHash = item.optString("sha256", "");
+        long expectedSize = item.optLong("size", -1);
+        if (!expectedHash.matches("[0-9a-f]{64}") || expectedSize <= 0)
+            throw new java.io.IOException("APK 内置文章校验信息无效");
+        boolean embedded = requiresEmbeddedStorage(safeSource);
+        File destination = (embedded ? embeddedBookFile(id) : new File(booksDir, id.replace('/', File.separatorChar))).getCanonicalFile();
+        File root = booksDir.getCanonicalFile();
+        if (!destination.toPath().startsWith(root.toPath())) throw new java.io.IOException("文章路径超出书库目录");
+        if (isCurrentBundledBook(destination, expectedHash)) {
+            if (embedded && !id.equals(readEmbeddedBookId(destination))) writeEmbeddedBookId(destination, id);
+            return;
+        }
+        android.os.StatFs storage = new android.os.StatFs(getFilesDir().getAbsolutePath());
+        if (storage.getAvailableBytes() < expectedSize + 64L * 1024 * 1024)
+            throw new java.io.IOException("手机剩余空间不足，无法恢复这篇文章");
+        File parent = destination.getParentFile();
+        if (parent == null || (!parent.isDirectory() && !parent.mkdirs()))
+            throw new java.io.IOException("无法创建文章目录");
+        File part = new File(destination.getAbsolutePath() + ".part");
+        part.delete();
+        java.security.MessageDigest digest;
+        try { digest = java.security.MessageDigest.getInstance("SHA-256"); }
+        catch (java.security.NoSuchAlgorithmException error) { throw new IllegalStateException(error); }
+        byte[] buffer = new byte[64 * 1024], head = new byte[16 * 1024];
+        int headSize = 0; long written = 0;
+        try (InputStream input = getAssets().open("bundled_output/" + archivePath);
+             OutputStream output = new FileOutputStream(part)) {
+            int n;
+            while ((n = input.read(buffer)) != -1) {
+                output.write(buffer, 0, n); digest.update(buffer, 0, n); written += n;
+                int copy = Math.min(n, head.length - headSize);
+                if (copy > 0) { System.arraycopy(buffer, 0, head, headSize, copy); headSize += copy; }
+            }
+            output.flush();
+            ((FileOutputStream) output).getFD().sync();
+        } catch (Exception error) {
+            part.delete();
+            if (error instanceof java.io.IOException) throw (java.io.IOException) error;
+            throw new java.io.IOException("读取 APK 内置文章失败", error);
+        }
+        String prefix = new String(head, 0, headSize, StandardCharsets.UTF_8);
+        if (written != expectedSize || !hex(digest.digest()).equals(expectedHash)
+                || !prefix.contains("[[FTTS:FORMAT=1]]") || !prefix.contains("[[FTTS:LANGS=zh,en,de]]")
+                || !prefix.contains("[[FTTS:UNIT=")) {
+            part.delete();
+            throw new java.io.IOException("APK 内置文章校验失败，文章未写入书库");
+        }
+        boolean replaced = destination.isFile();
+        new File(destination.getAbsolutePath() + ".ok").delete();
+        try { java.nio.file.Files.move(part.toPath(), destination.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING); }
+        catch (Exception error) { part.delete(); throw new java.io.IOException("无法保存恢复后的文章", error); }
+        try (OutputStream marker = new FileOutputStream(destination.getAbsolutePath() + ".ok")) {
+            marker.write(expectedHash.getBytes(StandardCharsets.US_ASCII));
+        }
+        if (embedded) writeEmbeddedBookId(destination, id);
+        File index = new File(new File(getFilesDir(), ".indexes"), hash(id) + ".bin");
+        if (index.isFile()) index.delete();
+        if (replaced) deleteBookAudio(id);
     }
 
     private boolean requiresEmbeddedStorage(String relativePath) {
@@ -979,6 +1090,15 @@ public final class MainActivity extends Activity {
     }
     private class Bridge {
         @JavascriptInterface public void retryEnglishStartup() { retryEnglishRuntime(); }
+        @JavascriptInterface public String ensureBundledArticle(String sourcePath) {
+            JSONObject result = new JSONObject();
+            try { MainActivity.this.ensureBundledArticle(sourcePath); result.put("ok", true); }
+            catch (Exception error) {
+                try { result.put("ok", false); result.put("error", error.getMessage() == null ? "文章恢复失败" : error.getMessage()); }
+                catch (Exception ignored) { }
+            }
+            return result.toString();
+        }
         @JavascriptInterface public String books() { return bookSnapshot; }
         @JavascriptInterface public String booksPage(int offset, int limit) {
             List<String> records; long revision;
@@ -1038,7 +1158,7 @@ public final class MainActivity extends Activity {
                 if (input.length() > 20000) return;
                 for (int i = 0; i < input.length(); i++) {
                     String id = input.optString(i, ""), safe = safeBookPath(id);
-                    if (safe == null || !safe.equals(id) || !id.startsWith("output/") || !id.toLowerCase(Locale.ROOT).endsWith(".txt")) return;
+                    if (safe == null || !safe.equals(id) || !(id.startsWith("output/") || id.startsWith(".usb-articles/")) || !id.toLowerCase(Locale.ROOT).endsWith(".txt")) return;
                     if (seen.add(id)) order.put(id);
                 }
                 File target = new File(getFilesDir(), "playback_book_order.json");
@@ -1111,15 +1231,58 @@ public final class MainActivity extends Activity {
             if (Build.VERSION.SDK_INT >= 26) startForegroundService(i); else startService(i);
             promptBackgroundPlaybackAllowance();
         }
-        @JavascriptInterface public void speakStudy(String text, String lang, float speed, int requestId) {
-            if (text == null || text.trim().isEmpty()) return;
-            Intent i = new Intent(MainActivity.this, ReaderService.class).setAction(ReaderService.PLAY);
-            i.putExtra("book", "__word__"); i.putExtra("index", requestId); i.putExtra("lang", "zh".equals(lang) ? "zh" : "en");
-            i.putExtra("text", text); i.putExtra("speed", speed);
-            i.putExtra("playbackPreferences", getSharedPreferences("reader_state", MODE_PRIVATE).getString("playback_preferences", "{}"));
-            i.putExtra("totalUnits", -1);
-            if (Build.VERSION.SDK_INT >= 26) startForegroundService(i); else startService(i);
-            promptBackgroundPlaybackAllowance();
+        @JavascriptInterface public boolean playReaderQueue(String book, int index, int totalUnits, String mode,
+                                                              float englishSpeed, float chineseSpeed, String rawOrder,
+                                                              String firstLanguage, String firstText) {
+            try {
+                File source = safeBook(book);
+                if (source == null || index < 0 || totalUnits <= index || totalUnits > 2_000_000 || firstText == null || firstText.trim().isEmpty()) return false;
+                if (!("zh".equals(firstLanguage) || "en".equals(firstLanguage))) return false;
+                JSONArray order = new JSONArray(rawOrder == null ? "[]" : rawOrder);
+                if (order.length() > 20000) return false;
+                boolean hasCurrent = false;
+                for (int i = 0; i < order.length(); i++) if (book.equals(order.optString(i))) { hasCurrent = true; break; }
+                if (!hasCurrent) order.put(0, book);
+                persistPlaybackBookOrder(order.toString());
+
+                JSONArray languages = new JSONArray();
+                if ("zh-en".equals(mode)) { languages.put("zh"); languages.put("en"); }
+                else if ("zh".equals(mode)) languages.put("zh");
+                else languages.put("en");
+                float en = Math.max(.55f, Math.min(1.35f, englishSpeed));
+                float zh = Math.max(.55f, Math.min(1.35f, chineseSpeed));
+                JSONObject speeds = new JSONObject().put("en", en).put("zh", zh);
+                String preferences = new JSONObject().put("languages", languages).put("speeds", speeds).toString();
+
+                Intent intent = new Intent(MainActivity.this, ReaderService.class).setAction(ReaderService.PLAY);
+                intent.putExtra("book", book); intent.putExtra("index", index); intent.putExtra("lang", firstLanguage);
+                intent.putExtra("text", firstText); intent.putExtra("speed", "zh".equals(firstLanguage) ? zh : en);
+                intent.putExtra("playbackPreferences", preferences); intent.putExtra("totalUnits", totalUnits);
+                intent.putExtra("bookFile", source.getAbsolutePath());
+                getSharedPreferences("reader_state", MODE_PRIVATE).edit().putString("playback_preferences", preferences).apply();
+                if (Build.VERSION.SDK_INT >= 26) startForegroundService(intent); else startService(intent);
+                promptBackgroundPlaybackAllowance();
+                return true;
+            } catch (Exception error) {
+                Log.e("EnglishThreeInOne", "Could not start native reader queue", error);
+                return false;
+            }
+        }
+        @JavascriptInterface public boolean speakStudy(String text, String lang, float speed, int requestId) {
+            if (text == null || text.trim().isEmpty()) return false;
+            try {
+                Intent i = new Intent(MainActivity.this, ReaderService.class).setAction(ReaderService.PLAY);
+                i.putExtra("book", "__word__"); i.putExtra("index", requestId); i.putExtra("lang", "zh".equals(lang) ? "zh" : "en");
+                i.putExtra("text", text); i.putExtra("speed", speed);
+                i.putExtra("playbackPreferences", getSharedPreferences("reader_state", MODE_PRIVATE).getString("playback_preferences", "{}"));
+                i.putExtra("totalUnits", -1);
+                if (Build.VERSION.SDK_INT >= 26) startForegroundService(i); else startService(i);
+                promptBackgroundPlaybackAllowance();
+                return true;
+            } catch (RuntimeException error) {
+                Log.e("EnglishThreeInOne", "Could not start native study speech", error);
+                return false;
+            }
         }
         @JavascriptInterface public boolean playPreparedQueue(String queueId) {
             if (queueId == null || !queueId.matches("q-[0-9a-f]{28}")) return false;
@@ -1129,6 +1292,34 @@ public final class MainActivity extends Activity {
         }
         @JavascriptInterface public String speechVoiceLabel(String lang) {
             return "zh".equals(lang) ? "FishTTS 离线中文 · Matcha" : ("kitten".equals(BuildConfig.ENGLISH_TTS_ENGINE) ? "FishTTS 离线英文 · Kitten 3F" : "FishTTS 离线英文 · Kokoro AF Bella");
+        }
+        @JavascriptInterface public void setReaderFullscreen(boolean enabled) {
+            runOnUiThread(() -> {
+                try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        android.view.WindowInsetsController controller = getWindow().getInsetsController();
+                        if (controller != null) {
+                            int bars = WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars();
+                            if (enabled) {
+                                controller.setSystemBarsBehavior(android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                                controller.hide(bars);
+                            } else {
+                                controller.show(bars);
+                                applyImmersiveMode();
+                            }
+                        }
+                    } else if (enabled) {
+                        getWindow().getDecorView().setSystemUiVisibility(
+                                View.SYSTEM_UI_FLAG_LAYOUT_STABLE | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                                | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_FULLSCREEN
+                                | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+                    } else {
+                        applyImmersiveMode();
+                    }
+                } catch (RuntimeException error) {
+                    Log.w("EnglishThreeInOne", "Could not change reader system-bar visibility", error);
+                }
+            });
         }
         @JavascriptInterface public void saveBackup(String filename, String json) {
             if (json == null || json.length() > 128_000_000) { backupSaved(false, "备份文件过大或内容无效"); return; }

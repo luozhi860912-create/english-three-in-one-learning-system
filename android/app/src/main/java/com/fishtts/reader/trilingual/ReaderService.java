@@ -50,6 +50,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -58,6 +59,7 @@ import java.util.concurrent.PriorityBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class ReaderService extends Service {
     private static final String TAG="FishTTSReaderService";
@@ -74,11 +76,16 @@ public final class ReaderService extends Service {
     private static final String[] ENGLISH_SCALES={"","thousand","million","billion","trillion","quadrillion"};
     private static final int NOTIFICATION=731;
     private static final int GENERATION_CONCURRENCY=4;
-    private static final int PREFETCH_UNITS=12;
+    // Keep a larger native speech runway so a slow on-device TTS pass does not
+    // leave the reader waiting between Chinese/English tracks or sentences.
+    private static final int PREFETCH_UNITS=40;
     private static final int RETAIN_RADIUS=40;
     private final ExecutorService generator=Executors.newFixedThreadPool(GENERATION_CONCURRENCY);
     private final ExecutorService playbackBookLoader=Executors.newSingleThreadExecutor();
     private final ExecutorService permanentAudioValidator=Executors.newSingleThreadExecutor();
+    private final ExecutorService cacheMaintenanceExecutor=Executors.newSingleThreadExecutor();
+    private final AtomicBoolean cacheMaintenanceStarted=new AtomicBoolean(false);
+    private final CountDownLatch cacheMaintenanceReady=new CountDownLatch(1);
     // Offline models share one synthesis engine lock. Queue their work by playback
     // priority rather than occupying the network pool with threads waiting on it.
     private final ThreadPoolExecutor offlineGenerator=new ThreadPoolExecutor(1,1,0,TimeUnit.MILLISECONDS,new PriorityBlockingQueue<>());
@@ -276,7 +283,7 @@ public final class ReaderService extends Service {
                 if(line.contains("[[FTTS:END_UNIT]]")){
                     String value=block.toString();
                     String zh=markedUnitText(value,"ZH"),en=markedUnitText(value,"EN"),de=markedUnitText(value,"DE");
-                    if(!zh.isEmpty()&&!en.isEmpty()&&!de.isEmpty())result.add(new PlaybackUnit(zh,en,de));
+                    if(!zh.isEmpty()&&!en.isEmpty())result.add(new PlaybackUnit(zh,en,de));
                     block=null;
                 }
             }
@@ -320,28 +327,50 @@ public final class ReaderService extends Service {
             @Override public void onSeekTo(long position){seek((int)Math.max(0,Math.min(Integer.MAX_VALUE,position)));}
         });
         File cache=audioCacheDir();if(!cache.exists())cache.mkdirs();
-        android.content.SharedPreferences prefs=getSharedPreferences("reader_state",MODE_PRIVATE);
-        if(!"en-lexicon-v3".equals(prefs.getString("english_lexicon_version",""))){File lexicon=new File(getFilesDir(),"tts-models/"+BuildConfig.ENGLISH_TTS_ENGINE+"/en/lexicon-en-us.txt");deleteFile(lexicon);deleteFile(new File(lexicon.getAbsolutePath()+".ok"));prefs.edit().putString("english_lexicon_version","en-lexicon-v3").commit();}
-        if(!NARRATION_PROFILE.equals(prefs.getString("narration_profile_version",""))){File[] old=cache.listFiles();if(old!=null)for(File file:old)if(file.getName().matches("[0-9a-f]{64}_\\d+_en_.*\\.(wav|mp3)(\\.part)?"))deleteFile(file);prefs.edit().putString("narration_profile_version",NARRATION_PROFILE).apply();}
-        if(!SYNTHESIS_PROFILE.equals(prefs.getString("tts_profile_version",""))){File[] old=cache.listFiles();if(old!=null)for(File file:old)if(file.getName().endsWith(".mp3")||file.getName().endsWith(".part"))deleteFile(file);prefs.edit().putString("tts_profile_version",SYNTHESIS_PROFILE).commit();}
-        if(!OfflineSpeech.PROFILE.equals(prefs.getString("offline_tts_profile",""))){deleteRecursively(new File(getFilesDir(),"tts-models"));File[] oldAudio=cache.listFiles();if(oldAudio!=null)for(File file:oldAudio){String name=file.getName();if(name.matches("[0-9a-f]{64}_\\d+_(zh|en)_v2\\.mp3")||name.matches("[0-9a-f]{64}_\\d+_(zh|en)_(kokoro|kitten)_offline_v\\d+\\.wav"))deleteFile(file);}prefs.edit().putString("offline_tts_profile",OfflineSpeech.PROFILE).commit();}
-        File[] stale=cache.listFiles();if(stale!=null)for(File file:stale)if(file.getName().endsWith(".part")||file.getName().startsWith("word-"))deleteFile(file);
-        File oldCache=new File(getCacheDir(),"tts");File[] obsolete=oldCache.listFiles();if(obsolete!=null)for(File file:obsolete)deleteFile(file);oldCache.delete();
+    }
+
+    // Cache/model migration can delete several large files. Keep it off the
+    // service's main-thread startup path so Android can promote playback to a
+    // foreground service before its startup deadline expires.
+    private void ensureCacheMaintenance(){
+        if(!cacheMaintenanceStarted.compareAndSet(false,true))return;
+        cacheMaintenanceExecutor.execute(()->{
+            try{
+                File cache=audioCacheDir();if(!cache.exists())cache.mkdirs();
+                android.content.SharedPreferences prefs=getSharedPreferences("reader_state",MODE_PRIVATE);
+                if(!"en-lexicon-v3".equals(prefs.getString("english_lexicon_version",""))){File lexicon=new File(getFilesDir(),"tts-models/"+BuildConfig.ENGLISH_TTS_ENGINE+"/en/lexicon-en-us.txt");deleteFile(lexicon);deleteFile(new File(lexicon.getAbsolutePath()+".ok"));prefs.edit().putString("english_lexicon_version","en-lexicon-v3").commit();}
+                if(!NARRATION_PROFILE.equals(prefs.getString("narration_profile_version",""))){File[] old=cache.listFiles();if(old!=null)for(File file:old)if(file.getName().matches("[0-9a-f]{64}_\\d+_en_.*\\.(wav|mp3)(\\.part)?"))deleteFile(file);prefs.edit().putString("narration_profile_version",NARRATION_PROFILE).apply();}
+                if(!SYNTHESIS_PROFILE.equals(prefs.getString("tts_profile_version",""))){File[] old=cache.listFiles();if(old!=null)for(File file:old)if(file.getName().endsWith(".mp3")||file.getName().endsWith(".part"))deleteFile(file);prefs.edit().putString("tts_profile_version",SYNTHESIS_PROFILE).commit();}
+                if(!OfflineSpeech.PROFILE.equals(prefs.getString("offline_tts_profile",""))){deleteRecursively(new File(getFilesDir(),"tts-models"));File[] oldAudio=cache.listFiles();if(oldAudio!=null)for(File file:oldAudio){String name=file.getName();if(name.matches("[0-9a-f]{64}_\\d+_(zh|en)_v2\\.mp3")||name.matches("[0-9a-f]{64}_\\d+_(zh|en)_(kokoro|kitten)_offline_v\\d+\\.wav"))deleteFile(file);}prefs.edit().putString("offline_tts_profile",OfflineSpeech.PROFILE).commit();}
+                File[] stale=cache.listFiles();if(stale!=null)for(File file:stale)if(file.getName().endsWith(".part")||file.getName().startsWith("word-"))deleteFile(file);
+                File oldCache=new File(getCacheDir(),"tts");File[] obsolete=oldCache.listFiles();if(obsolete!=null)for(File file:obsolete)deleteFile(file);oldCache.delete();
+            }catch(Exception error){Log.e(TAG,"Could not finish audio-cache maintenance; playback will continue",error);}
+            finally{cacheMaintenanceReady.countDown();}
+        });
+    }
+
+    private void awaitCacheMaintenance() throws java.io.IOException {
+        try{if(!cacheMaintenanceReady.await(120,TimeUnit.SECONDS))throw new java.io.IOException("离线语音缓存准备超时，请重试当前句");}
+        catch(InterruptedException error){Thread.currentThread().interrupt();throw new java.io.IOException("离线语音缓存准备已取消",error);}
     }
 
     @Override public int onStartCommand(Intent intent,int flags,int startId){
-        if(intent==null){if(restoreLocalQueueSession(startId))return START_STICKY;return restoreBackgroundSession(startId)?START_STICKY:START_NOT_STICKY;}
+        if(intent==null){if(restoreLocalQueueSession(startId))return START_STICKY;ensureCacheMaintenance();startForeground(NOTIFICATION,notification("正在恢复朗读服务"));return restoreBackgroundSession(startId)?START_STICKY:START_NOT_STICKY;}
         String action=intent.getAction();
-        if(PLAY.equals(action))begin(intent);
-        else if(START_LOCAL_QUEUE.equals(action))beginLocalQueue(intent);
-        else if(PREFETCH.equals(action))beginPrefetch(intent);
+        if(PLAY.equals(action)){ensureCacheMaintenance();begin(intent);}
+        else if(START_LOCAL_QUEUE.equals(action)){startForeground(NOTIFICATION,notification("正在准备离线播放队列"));beginLocalQueue(intent);}
+        else if(PREFETCH.equals(action)){ensureCacheMaintenance();beginPrefetch(intent);}
         else if(SET_PREFS.equals(action)){updatePlaybackPreferences(intent.getStringExtra("playbackPreferences"));if(player==null&&!playRequested&&!hasPendingJobs())stopSelf(startId);}
         else if(RETAIN.equals(action)){retainAudioWindow(intent.getStringExtra("book"),intent.getIntExtra("center",-1));if(player==null&&!playRequested&&!hasPendingJobs())stopSelf(startId);}
         else if(PAUSE.equals(action))pausePlayback();
         else if(RESUME.equals(action))resumePlayback();
         else if(SEEK.equals(action))seek(intent.getIntExtra("position",0));
         else if(SPEED.equals(action))setSpeed(intent.getFloatExtra("speed",1f));
-        else if(STOP.equals(action))stopPlayback(true);
+        // stop() can be the first command after Android has already torn down
+        // an idle service. Some Android builds still deliver that start through
+        // the foreground-service start path. Promote before handling it so the
+        // five-second FGS deadline cannot crash the whole app.
+        else if(STOP.equals(action)){startForeground(NOTIFICATION,notification("正在停止播放"));stopPlayback(true);}
         else if(QUERY.equals(action)){emit(player==null?"idle":paused?"paused":"playing",safePosition(),safeDuration(),null);if(player==null&&!hasCachedWork())stopSelf();else reportPrefetchProgress();}
         return START_STICKY;
     }
@@ -573,6 +602,7 @@ public final class ReaderService extends Service {
     }
 
     private File requestOfflineAudio(AudioJob job,AudioKey key,String value)throws Exception{
+        awaitCacheMaintenance();
         String narration=prepareNarrationText(value,key.lang);
         if(!hasSpeakableText(narration,key.lang))throw new Exception("EMPTY_AUDIO: 清除无效符号后没有可朗读正文");
         if(job.cancelled)throw new CancellationException("生成请求已取消");
@@ -746,7 +776,7 @@ public final class ReaderService extends Service {
     }
 
     private boolean isSafePlaybackBookId(String id){
-        if(id==null||!id.startsWith("output/")||!id.toLowerCase(Locale.ROOT).endsWith(".txt")||id.indexOf('\\')>=0)return false;
+        if(id==null||!(id.startsWith("output/")||id.startsWith(".usb-articles/"))||!id.toLowerCase(Locale.ROOT).endsWith(".txt")||id.indexOf('\\')>=0)return false;
         for(String part:id.split("/"))if(part.isEmpty()||part.equals(".")||part.equals(".."))return false;
         return true;
     }
@@ -754,9 +784,9 @@ public final class ReaderService extends Service {
     private File playbackFileForId(String id){
         if(!isSafePlaybackBookId(id))return null;
         try{
-            File root=new File(getFilesDir(),"books").getCanonicalFile();String relative=id.substring("output/".length());File file;
-            boolean embedded=false;for(String part:relative.split("/"))if(part.getBytes(StandardCharsets.UTF_8).length>180){embedded=true;break;}
-            if(embedded){String digest=hash(id);file=new File(new File(new File(root,".embedded"),digest.substring(0,2)),digest+".txt");}
+            File root=new File(getFilesDir(),"books").getCanonicalFile();String relative=id.startsWith("output/")?id.substring("output/".length()):id;File file;
+            boolean embedded=false;if(id.startsWith("output/"))for(String part:relative.split("/"))if(part.getBytes(StandardCharsets.UTF_8).length>180){embedded=true;break;}
+            if(embedded&&id.startsWith("output/")){String digest=hash(id);file=new File(new File(new File(root,".embedded"),digest.substring(0,2)),digest+".txt");}
             else file=new File(root,id);
             file=file.getCanonicalFile();if(!file.toPath().startsWith(root.toPath())||!file.isFile()||!new File(file.getAbsolutePath()+".ok").isFile())return null;
             return file;
@@ -1075,5 +1105,5 @@ public final class ReaderService extends Service {
         return builder.build();
     }
     private void updateNotification(String value){((NotificationManager)getSystemService(NOTIFICATION_SERVICE)).notify(NOTIFICATION,notification(value));}
-    @Override public void onDestroy(){++requestNo;handler.removeCallbacks(ticker);handler.removeCallbacks(idleShutdown);releasePlayer();deletePlayingAudio();clearPrefetch();generator.shutdownNow();offlineGenerator.shutdownNow();permanentAudioValidator.shutdownNow();if(offlineSpeech!=null){OfflineSpeech speech=offlineSpeech;Thread releaseThread=new Thread(speech::release,"fishtts-model-release");releaseThread.setDaemon(true);releaseThread.start();}releaseWakeLock();abandonPlaybackAudioFocus();playbackBookLoader.shutdownNow();discardPendingAudio();if(mediaSession!=null){mediaSession.setActive(false);mediaSession.release();mediaSession=null;}super.onDestroy();}
+    @Override public void onDestroy(){++requestNo;handler.removeCallbacks(ticker);handler.removeCallbacks(idleShutdown);releasePlayer();deletePlayingAudio();clearPrefetch();generator.shutdownNow();offlineGenerator.shutdownNow();cacheMaintenanceExecutor.shutdownNow();permanentAudioValidator.shutdownNow();if(offlineSpeech!=null){OfflineSpeech speech=offlineSpeech;Thread releaseThread=new Thread(speech::release,"fishtts-model-release");releaseThread.setDaemon(true);releaseThread.start();}releaseWakeLock();abandonPlaybackAudioFocus();playbackBookLoader.shutdownNow();discardPendingAudio();if(mediaSession!=null){mediaSession.setActive(false);mediaSession.release();mediaSession=null;}super.onDestroy();}
 }

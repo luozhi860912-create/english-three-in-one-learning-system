@@ -8,7 +8,14 @@ $ErrorActionPreference = 'Stop'
 
 $projectRoot = Split-Path -Parent $PSScriptRoot
 $adbCommand = Get-Command adb.exe -ErrorAction SilentlyContinue
-$adb = if ($adbCommand) { $adbCommand.Source } else { 'C:\Users\bxyxg\AppData\Local\Android\Sdk\platform-tools\adb.exe' }
+$adbCandidates = @(
+  if ($adbCommand) { $adbCommand.Source }
+  if ($env:ANDROID_SDK_ROOT) { Join-Path $env:ANDROID_SDK_ROOT 'platform-tools\adb.exe' }
+  if ($env:ANDROID_HOME) { Join-Path $env:ANDROID_HOME 'platform-tools\adb.exe' }
+  if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'Android\Sdk\platform-tools\adb.exe' }
+)
+$adb = @($adbCandidates | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1)
+if (-not $adb) { $adb = 'adb.exe' }
 $phonePackageCandidates = @('com.bxyxg.englishthreeinone', 'com.bxyxg.englishthreeinone.seamless', 'com.bxyxg.englishthreeinone.seamless.parallel')
 $pcApi = 'http://127.0.0.1:8790'
 $phoneApi = 'http://127.0.0.1:18791'
@@ -62,7 +69,7 @@ function Parse-JsonOrDefault {
   return (ConvertFrom-Json -InputObject $Text)
 }
 
-if (-not (Test-Path -LiteralPath $adb -PathType Leaf)) { throw "找不到 ADB：$adb" }
+if (-not (Get-Command $adb -ErrorAction SilentlyContinue)) { throw "找不到 ADB：$adb；请将 adb.exe 加入 PATH，或设置 ANDROID_SDK_ROOT。" }
 $deviceLines = @(& $adb devices)
 $readyDevices = @($deviceLines | Where-Object { $_ -match '^\S+\s+device$' })
 if ($readyDevices.Count -ne 1) { throw '请只连接一台手机，并在手机上允许 USB 调试。' }
@@ -125,6 +132,7 @@ $merged.study_sessions = @(Merge-Rows @($pc.study_sessions) @($phone.study_sessi
 $merged.spelling_attempts = @(Merge-Rows @($pc.spelling_attempts) @($phone.spelling_attempts) @('attempt_id') $null)
 $merged.playback_progress = @(Merge-Rows @($pc.playback_progress) @($phone.playback_progress) @('pack_id','article_id') 'updated_at')
 $merged.article_listen_progress = @(Merge-Rows @($pc.article_listen_progress) @($phone.article_listen_progress) @('article_id') 'updated_at')
+$merged.article_reader_progress = @(Merge-Rows @($pc.article_reader_progress) @($phone.article_reader_progress) @('article_id') 'updated_at')
 $merged.sentence_flags = @(Merge-Rows @($pc.sentence_flags) @($phone.sentence_flags) @('flag_id') $null)
 $merged.pack_schedule = @(Merge-Rows @($pc.pack_schedule) @($phone.pack_schedule) @('pack_id','role') 'updated_at')
 $merged.legacy_evidence = @(Merge-Rows @($pc.legacy_evidence) @($phone.legacy_evidence) @('source','word_key') 'imported_at')
@@ -134,6 +142,56 @@ $payload = ConvertTo-Json -InputObject $merged -Depth 100 -Compress
 [IO.File]::WriteAllText($mergedFile, $payload, [Text.UTF8Encoding]::new($false))
 $pcImport = Invoke-RestMethod -Method Post -Uri "$pcApi/api/import" -ContentType 'application/json; charset=utf-8' -Body $payload -TimeoutSec 180
 $phoneImport = Invoke-RestMethod -Method Post -Uri "$phoneApi/api/import" -ContentType 'application/json; charset=utf-8' -Body $payload -TimeoutSec 180
+
+# Newly added bilingual article TXT files can travel over the same USB tunnel.
+# The Android app stores them in its private book directory and extends its own
+# manifest, so later additions do not require rebuilding the APK.
+$articleSyncAdded = 0
+$articleSyncSkipped = 0
+$articleSyncFailures = [Collections.Generic.List[string]]::new()
+try {
+  $projectConfigPath = Join-Path $projectRoot 'config.json'
+  if (-not (Test-Path -LiteralPath $projectConfigPath -PathType Leaf)) {
+    $projectConfigPath = Join-Path $projectRoot 'windows\config.json'
+  }
+  $projectConfig = Get-Content -LiteralPath $projectConfigPath -Raw -Encoding utf8 | ConvertFrom-Json
+  $articleRoot = [IO.Path]::GetFullPath([string]$projectConfig.fish_source_root)
+  if (-not (Test-Path -LiteralPath $articleRoot -PathType Container)) { throw "找不到文章库目录：$articleRoot" }
+  $phoneArticleIds = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+  $page = 0
+  do {
+    $indexPage = Invoke-RestMethod "$phoneApi/api/articles?status=all&q=&page=$page&limit=500" -TimeoutSec 30
+    foreach ($article in @($indexPage.items)) { if ($article.id) { $null = $phoneArticleIds.Add([string]$article.id) } }
+    $page++
+  } while ($indexPage.has_more -and $page -lt 400)
+  $rootPrefix = $articleRoot.TrimEnd([char[]]@('\','/')) + [IO.Path]::DirectorySeparatorChar
+  foreach ($file in Get-ChildItem -LiteralPath $articleRoot -Filter '*.txt' -File -Recurse -ErrorAction SilentlyContinue) {
+    if ($file.FullName -match '[\\/]\.usb-articles[\\/]') { continue }
+    $relativePath = $file.FullName.Substring($rootPrefix.Length).Replace('\','/')
+    $pathBytes = [Text.Encoding]::UTF8.GetBytes($relativePath)
+    $sha256 = [Security.Cryptography.SHA256]::Create()
+    try { $pathHash = [BitConverter]::ToString($sha256.ComputeHash($pathBytes)).Replace('-','').ToLowerInvariant() }
+    finally { $sha256.Dispose() }
+    $id = $pathHash.Substring(0,24)
+    if ($phoneArticleIds.Contains($id)) { continue }
+    if ($file.Length -lt 32 -or $file.Length -gt 100MB) { $articleSyncSkipped++; continue }
+    $stream = [IO.File]::OpenRead($file.FullName)
+    try {
+      $headerBytes = [byte[]]::new([Math]::Min(8192, [int]$file.Length))
+      $read = $stream.Read($headerBytes, 0, $headerBytes.Length)
+      $header = [Text.Encoding]::UTF8.GetString($headerBytes, 0, $read)
+    } finally { $stream.Dispose() }
+    if (-not ($header.Contains('[[FTTS:UNIT=') -and $header.Contains('[[FTTS:EN]]') -and $header.Contains('[[FTTS:ZH]]'))) { $articleSyncSkipped++; continue }
+    try {
+      $sha = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+      $encodedPath = [Uri]::EscapeDataString($relativePath)
+      $null = Invoke-WebRequest -Method Put -Uri "$phoneApi/api/usb-sync/article/$id`?path=$encodedPath&sha256=$sha" -InFile $file.FullName -ContentType 'text/plain; charset=utf-8' -TimeoutSec 180
+      $null = $phoneArticleIds.Add($id)
+      $articleSyncAdded++
+      Write-Host "已同步新文章：$relativePath"
+    } catch { $articleSyncFailures.Add("$relativePath：$($_.Exception.Message)") }
+  }
+} catch { $articleSyncFailures.Add("文章增量同步未完成：$($_.Exception.Message)") }
 
 # Move only content-addressed, ready WAV assets over the existing USB ADB tunnel.
 # PC audio remains outside Git and the phone stores it below its permanent learning-audio directory.
@@ -215,6 +273,8 @@ Write-Host 'USB 双端同步完成。'
 Write-Host "备份目录：$backupDir"
 Write-Host "评级事件并集：$(@($merged.events).Count)；文章任务：$(@($merged.study_packs).Count)；词库任务：$(@($merged.vocabulary_tasks).Count)"
 Write-Host "离线音频队列：$audioQueuesSynced 个；本次新增 WAV：$audioObjectsSent 个（只增量传输）。"
+Write-Host "新增文章：$articleSyncAdded 篇；忽略非双语文章或超限文件：$articleSyncSkipped 个。"
 if ($audioFailures.Count -gt 0) { Write-Warning ("音频有 {0} 项失败；进度同步已完成。请按队列提示重试。" -f $audioFailures.Count) }
+if ($articleSyncFailures.Count -gt 0) { Write-Warning ("文章有 {0} 项失败；学习记录同步已完成。可重新运行本脚本补传。" -f $articleSyncFailures.Count); foreach ($failure in $articleSyncFailures) { Write-Warning $failure } }
 Write-Host "手机与电脑统计一致：单词 $($pcAfter.stats.tracked_words)，文章学习包 $($pcAfter.stats.packs)。"
 Write-Host '同步只走 USB/本机端口，不使用互联网。'

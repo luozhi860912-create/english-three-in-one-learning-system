@@ -52,6 +52,7 @@ def init():
         CREATE TABLE IF NOT EXISTS spelling_attempts(attempt_id TEXT PRIMARY KEY,session_id TEXT NOT NULL,word_key TEXT NOT NULL,mode TEXT NOT NULL,typed TEXT NOT NULL,error_count INTEGER NOT NULL,hint_used INTEGER NOT NULL,answer_revealed INTEGER NOT NULL,created_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS playback_progress(pack_id TEXT NOT NULL REFERENCES study_packs ON DELETE CASCADE,article_id TEXT NOT NULL,unit_index INTEGER NOT NULL DEFAULT 0,mode TEXT NOT NULL,updated_at TEXT NOT NULL,PRIMARY KEY(pack_id,article_id));
         CREATE TABLE IF NOT EXISTS article_listen_progress(article_id TEXT PRIMARY KEY,unit_index INTEGER NOT NULL DEFAULT 0,mode TEXT NOT NULL DEFAULT 'zh-en',completed INTEGER NOT NULL DEFAULT 0,updated_at TEXT NOT NULL,filter TEXT NOT NULL DEFAULT 'all',include_untested INTEGER NOT NULL DEFAULT 0,pre_read_combos_json TEXT NOT NULL DEFAULT '[]');
+        CREATE TABLE IF NOT EXISTS article_reader_progress(article_id TEXT PRIMARY KEY,unit_index INTEGER NOT NULL DEFAULT 0,mode TEXT NOT NULL DEFAULT 'zh-en',updated_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS sentence_flags(flag_id TEXT PRIMARY KEY,pack_id TEXT NOT NULL,article_id TEXT NOT NULL,unit_index INTEGER NOT NULL,reason TEXT NOT NULL,created_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS legacy_evidence(source TEXT NOT NULL,word_key TEXT NOT NULL,detail_json TEXT NOT NULL,imported_at TEXT NOT NULL,PRIMARY KEY(source,word_key));
         CREATE TABLE IF NOT EXISTS review_due_snapshots(event_uuid TEXT PRIMARY KEY,before_due_at TEXT,after_due_at TEXT);
@@ -156,9 +157,26 @@ def valid_pre_read_combos(value):
 def read_article(aid):
     meta=article_meta(aid)
     if not meta:raise KeyError("找不到这篇文章")
-    p=(FISH_ROOT/Path(*meta["path"].split("/"))).resolve()
-    try:p.relative_to(FISH_ROOT.resolve())
-    except ValueError:raise ValueError("文章路径超出原书库目录")
+    relative=str(meta["path"] or "").replace("\\","/")
+    parts=relative.split("/")
+    if not relative or any(part in ("",".","..") for part in parts):raise ValueError("文章路径无效")
+    root=FISH_ROOT.resolve()
+    p=None
+    for candidate in (root/Path(*parts),root/"output"/Path(*parts)):
+        resolved=candidate.resolve()
+        try:resolved.relative_to(root)
+        except ValueError:continue
+        if resolved.is_file():p=resolved;break
+    if p is None:
+        embedded_id="output/"+relative
+        digest=hashlib.sha256(embedded_id.encode("utf-8")).hexdigest()
+        candidate=(root/".embedded"/digest[:2]/(digest+".txt")).resolve()
+        try:candidate.relative_to(root)
+        except ValueError:raise ValueError("文章路径超出原书库目录")
+        try:stored_id=Path(str(candidate)+".path").read_text(encoding="utf-8").strip()
+        except OSError:stored_id=""
+        if stored_id==embedded_id and candidate.is_file():p=candidate
+    if p is None:raise FileNotFoundError("原书库文章不存在，且 APK 内置文章尚未恢复："+relative)
     if not p.is_file():raise FileNotFoundError("原书库文章不存在："+str(p))
     raw=p.read_bytes()
     try:t=raw.decode("utf-8-sig")
@@ -182,6 +200,28 @@ def save_article_listen_progress(d):
     stamp=now()
     with LOCK,local() as c:c.execute("INSERT INTO article_listen_progress(article_id,unit_index,mode,completed,updated_at,filter,include_untested,pre_read_combos_json) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(article_id) DO UPDATE SET unit_index=excluded.unit_index,mode=excluded.mode,completed=excluded.completed,updated_at=excluded.updated_at,filter=excluded.filter,include_untested=excluded.include_untested,pre_read_combos_json=excluded.pre_read_combos_json",(aid,unit,mode,completed,stamp,level_filter,include_untested,pre_read_json))
     return {"ok":True,"article_id":aid,"unit_index":unit,"mode":mode,"filter":level_filter,"include_untested":bool(include_untested),"pre_read_combos":pre_read_combos,"completed":bool(completed),"updated_at":stamp}
+
+def read_article_reader_progress(aid):
+    aid=str(aid or "").strip()
+    if not article_meta(aid):raise KeyError("找不到这篇文章")
+    with LOCK,local() as c:row=c.execute("SELECT article_id,unit_index,mode,updated_at FROM article_reader_progress WHERE article_id=?",(aid,)).fetchone()
+    return {"position":dict(row) if row else None}
+
+def save_article_reader_progress(d):
+    aid=str(d.get("article_id") or "").strip()
+    if not article_meta(aid):raise KeyError("找不到这篇文章")
+    mode=str(d.get("mode") or "zh-en")
+    if mode not in ("zh-en","en","zh"):raise ValueError("阅读器配音模式不正确")
+    try:unit=max(0,min(300000,int(d.get("unit_index",0))))
+    except (TypeError,ValueError):raise ValueError("阅读位置不正确")
+    raw_stamp=str(d.get("updated_at") or "")
+    try:
+        parsed=datetime.fromisoformat(raw_stamp.replace("Z","+00:00"))
+        if parsed.tzinfo is None:parsed=parsed.replace(tzinfo=SHANGHAI)
+        stamp=parsed.astimezone(SHANGHAI).isoformat(timespec="milliseconds")
+    except (TypeError,ValueError):stamp=now()
+    with LOCK,local() as c:c.execute("INSERT INTO article_reader_progress(article_id,unit_index,mode,updated_at) VALUES(?,?,?,?) ON CONFLICT(article_id) DO UPDATE SET unit_index=excluded.unit_index,mode=excluded.mode,updated_at=excluded.updated_at",(aid,unit,mode,stamp))
+    return {"ok":True,"position":{"article_id":aid,"unit_index":unit,"mode":mode,"updated_at":stamp}}
 
 def states_for(keys):
     keys=list(dict.fromkeys(norm(x) for x in keys if norm(x))); result={}
@@ -337,17 +377,27 @@ def list_vocabulary_tasks():
     with LOCK,local() as c:
         return [dict(r) for r in c.execute("SELECT * FROM vocabulary_tasks ORDER BY created_at DESC")]
 
-def vocabulary_task_contexts(task_id,word):
-    task=get_vocabulary_task(task_id);key=norm(word)
+def vocabulary_task_contexts(task_id,word,page=0,limit=6):
+    task=get_vocabulary_task(task_id);key=norm(word);page=max(0,int(page));limit=max(1,min(12,int(limit)));offset=page*limit
     with LOCK,local() as c:
-        rows=c.execute("""SELECT DISTINCT o.article_id,a.title,o.unit_index,o.ordinal,o.start_utf16,o.end_utf16,o.surface,a.units_json
-            FROM word_occurrences o JOIN pack_articles a ON a.pack_id=o.pack_id AND a.article_id=o.article_id
-            WHERE o.word_key=? ORDER BY a.title,o.unit_index,o.ordinal""",(key,)).fetchall()
-        out=[]
-        for x in rows:
-            u=json.loads(x["units_json"])[x["unit_index"]]
-            out.append({"article_id":x["article_id"],"title":x["title"],"unit_index":x["unit_index"],"unit_number":u.get("number",str(x["unit_index"]+1)),"occurrence":x["ordinal"]+1,"start":x["start_utf16"],"end":x["end_utf16"],"surface":x["surface"],"en":u.get("en",""),"zh":u.get("zh","")})
-    return {"task_id":task_id,"task_title":task["title"],"word":word,"contexts":out}
+        rows=c.execute("""WITH selected AS (
+                SELECT o.pack_id,o.article_id,o.unit_index,MIN(a.title) title FROM word_occurrences o
+                JOIN pack_articles a ON a.pack_id=o.pack_id AND a.article_id=o.article_id
+                WHERE o.word_key=? GROUP BY o.pack_id,o.article_id,o.unit_index ORDER BY title,o.pack_id,o.article_id,o.unit_index LIMIT ? OFFSET ?
+            )
+            SELECT o.pack_id,o.article_id,a.title,o.unit_index,o.ordinal,o.start_utf16,o.end_utf16,o.surface,a.units_json
+            FROM selected s JOIN word_occurrences o ON o.pack_id=s.pack_id AND o.article_id=s.article_id AND o.unit_index=s.unit_index
+            JOIN pack_articles a ON a.article_id=o.article_id AND a.pack_id=o.pack_id
+            WHERE o.word_key=? ORDER BY a.title,o.pack_id,o.article_id,o.unit_index,o.ordinal""",(key,limit+1,offset,key)).fetchall()
+    out=[];seen_units=set();has_more=False
+    for x in rows:
+        unit=(x["pack_id"],x["article_id"],x["unit_index"])
+        if unit not in seen_units:
+            if len(seen_units)>=limit:has_more=True;continue
+            seen_units.add(unit)
+        u=json.loads(x["units_json"])[x["unit_index"]]
+        out.append({"article_id":x["article_id"],"title":x["title"],"unit_index":x["unit_index"],"unit_number":u.get("number",str(x["unit_index"]+1)),"occurrence":x["ordinal"]+1,"start":x["start_utf16"],"end":x["end_utf16"],"surface":x["surface"],"en":u.get("en",""),"zh":u.get("zh","")})
+    return {"task_id":task_id,"task_title":task["title"],"word":word,"contexts":out,"page":page,"limit":limit,"total_units":None,"has_more":has_more}
 
 def get_pack(pid):
     with LOCK,local() as c:
@@ -370,18 +420,31 @@ def get_pack(pid):
         else:buckets["拼写待练"]+=1
     pack.update({"articles":arts,"words":ws,"buckets":buckets,"schedule":schedules});return pack
 
-def pack_contexts(pid,word):
-    k=norm(word)
+def pack_contexts(pid,word,page=0,limit=6):
+    k=norm(word);page=max(0,int(page));limit=max(1,min(12,int(limit)));offset=page*limit
     with LOCK,local() as c:
         if not c.execute("SELECT 1 FROM study_packs WHERE pack_id=?",(pid,)).fetchone():raise KeyError("学习包不存在")
         r=c.execute("SELECT surface,meaning FROM pack_words WHERE pack_id=? AND word_key=?",(pid,k)).fetchone()
         if not r:raise KeyError("这个词不在当前学习包")
-        rows=c.execute("SELECT o.article_id,a.title,o.unit_index,o.ordinal,o.start_utf16,o.end_utf16,o.surface,a.units_json FROM word_occurrences o JOIN pack_articles a ON a.pack_id=o.pack_id AND a.article_id=o.article_id WHERE o.pack_id=? AND o.word_key=? ORDER BY a.rowid,o.unit_index,o.ordinal",(pid,k)).fetchall()
-        out=[]
-        for x in rows:
-            u=json.loads(x["units_json"])[x["unit_index"]]
-            out.append({"article_id":x["article_id"],"title":x["title"],"unit_index":x["unit_index"],"unit_number":u.get("number",str(x["unit_index"]+1)),"occurrence":x["ordinal"]+1,"start":x["start_utf16"],"end":x["end_utf16"],"surface":x["surface"],"en":u.get("en",""),"zh":u.get("zh","")})
-    return {"word":r["surface"],"meaning":r["meaning"],"contexts":out}
+        rows=c.execute("""WITH selected AS (
+                SELECT a.article_id,o.unit_index,a.title,a.rowid article_order FROM word_occurrences o
+                JOIN pack_articles a ON a.pack_id=o.pack_id AND a.article_id=o.article_id
+                WHERE o.pack_id=? AND o.word_key=? GROUP BY a.article_id,o.unit_index
+                ORDER BY article_order,o.unit_index LIMIT ? OFFSET ?
+            )
+            SELECT o.article_id,a.title,o.unit_index,o.ordinal,o.start_utf16,o.end_utf16,o.surface,a.units_json
+            FROM selected s JOIN word_occurrences o ON o.pack_id=? AND o.article_id=s.article_id AND o.unit_index=s.unit_index
+            JOIN pack_articles a ON a.pack_id=o.pack_id AND a.article_id=o.article_id
+            WHERE o.word_key=? ORDER BY s.article_order,o.unit_index,o.ordinal""",(pid,k,limit+1,offset,pid,k)).fetchall()
+    out=[];seen_units=set();has_more=False
+    for x in rows:
+        unit=(x["article_id"],x["unit_index"])
+        if unit not in seen_units:
+            if len(seen_units)>=limit:has_more=True;continue
+            seen_units.add(unit)
+        u=json.loads(x["units_json"])[x["unit_index"]]
+        out.append({"article_id":x["article_id"],"title":x["title"],"unit_index":x["unit_index"],"unit_number":u.get("number",str(x["unit_index"]+1)),"occurrence":x["ordinal"]+1,"start":x["start_utf16"],"end":x["end_utf16"],"surface":x["surface"],"en":u.get("en",""),"zh":u.get("zh","")})
+    return {"word":r["surface"],"meaning":r["meaning"],"contexts":out,"page":page,"limit":limit,"total_units":None,"has_more":has_more}
 
 def schedule_pack(pid,role):
     if role not in ("today","tomorrow"):raise ValueError("学习日期类型不正确")
@@ -400,12 +463,12 @@ def save_session(d):
 
 def save_activity_session(d):
     sid=str(d.get("session_id") or "");scope=str(d.get("scope_key") or "");mode=str(d.get("mode") or "")
-    queue=d.get("queue") or [];state=d.get("state") or {};status=str(d.get("status") or "active")
+    has_queue="queue" in d;queue=d.get("queue") or [];state=d.get("state") or {};status=str(d.get("status") or "active")
     if not sid or len(sid)>120 or not scope or len(scope)>500 or not mode or len(mode)>300:raise ValueError("学习任务信息不完整")
-    if not isinstance(queue,list) or len(queue)>30000 or not isinstance(state,dict):raise ValueError("学习任务数据格式不正确")
+    if (has_queue and (not isinstance(queue,list) or len(queue)>30000)) or not isinstance(state,dict):raise ValueError("学习任务数据格式不正确")
     if status not in ("active","backlog","completed","replaced","abandoned"):raise ValueError("学习任务状态不正确")
     with LOCK,local() as c:
-        c.execute("INSERT INTO activity_sessions VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET cursor=excluded.cursor,queue_json=excluded.queue_json,state_json=excluded.state_json,status=excluded.status,updated_at=excluded.updated_at",(sid,scope,mode,max(0,int(d.get("cursor",0))),json.dumps(queue,ensure_ascii=False),json.dumps(state,ensure_ascii=False),status,now()))
+        c.execute("INSERT INTO activity_sessions VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET cursor=excluded.cursor,queue_json=CASE WHEN ? THEN excluded.queue_json ELSE activity_sessions.queue_json END,state_json=excluded.state_json,status=excluded.status,updated_at=excluded.updated_at",(sid,scope,mode,max(0,int(d.get("cursor",0))),json.dumps(queue if has_queue else [],ensure_ascii=False),json.dumps(state,ensure_ascii=False),status,now(),int(has_queue)))
     return {"ok":True,"session_id":sid}
 
 def activity_backlog(scope,mode):
@@ -602,10 +665,11 @@ def export_data():
         attempts=[dict(r) for r in c.execute("SELECT * FROM spelling_attempts")]
         playback=[dict(r) for r in c.execute("SELECT * FROM playback_progress")]
         listen_progress=[dict(r) for r in c.execute("SELECT * FROM article_listen_progress")]
+        reader_progress=[dict(r) for r in c.execute("SELECT * FROM article_reader_progress")]
         flags=[dict(r) for r in c.execute("SELECT * FROM sentence_flags")]
         schedules=[dict(r) for r in c.execute("SELECT * FROM pack_schedule")]
         evidence=[dict(r) for r in c.execute("SELECT * FROM legacy_evidence")]
-    return {"format":"english-three-in-one-progress","schema_version":4,"exported_at":now(),"study_packs":packs,"vocabulary_tasks":vocabulary_tasks,"pack_articles":articles,"pack_words":pack_words,"word_occurrences":occurrences,"states":states,"events":events,"due_snapshots":due,"rating_requests":requests,"activity_sessions":sessions,"study_sessions":study,"spelling_attempts":attempts,"playback_progress":playback,"article_listen_progress":listen_progress,"sentence_flags":flags,"pack_schedule":schedules,"legacy_evidence":evidence}
+    return {"format":"english-three-in-one-progress","schema_version":4,"exported_at":now(),"study_packs":packs,"vocabulary_tasks":vocabulary_tasks,"pack_articles":articles,"pack_words":pack_words,"word_occurrences":occurrences,"states":states,"events":events,"due_snapshots":due,"rating_requests":requests,"activity_sessions":sessions,"study_sessions":study,"spelling_attempts":attempts,"playback_progress":playback,"article_listen_progress":listen_progress,"article_reader_progress":reader_progress,"sentence_flags":flags,"pack_schedule":schedules,"legacy_evidence":evidence}
 
 def import_data(data):
     if not isinstance(data,dict) or data.get("format")!="english-three-in-one-progress" or int(data.get("schema_version",0)) not in (1,2,3,4):raise ValueError("备份格式或版本不兼容")
@@ -680,6 +744,11 @@ def import_data(data):
             if aid not in article_ids or mode not in ("zh-en","en","zh","smart","bilingual","english") or (level_filter not in ("all","needs") and not re.fullmatch(r"[ls]:[0-4]",level_filter)):continue
             current=c.execute("SELECT updated_at FROM article_listen_progress WHERE article_id=?",(aid,)).fetchone()
             if not current or stamp>str(current[0]):c.execute("INSERT OR REPLACE INTO article_listen_progress(article_id,unit_index,mode,completed,updated_at,filter,include_untested,pre_read_combos_json) VALUES(?,?,?,?,?,?,?,?)",(aid,max(0,int(x.get("unit_index",0))),mode,int(bool(x.get("completed"))),stamp,level_filter,int(bool(x.get("include_untested"))),pre_read_json))
+        for x in data.get("article_reader_progress",[]):
+            aid=str(x.get("article_id") or "");mode=str(x.get("mode") or "zh-en");stamp=str(x.get("updated_at") or now())
+            if aid not in article_ids or mode not in ("zh-en","en","zh"):continue
+            current=c.execute("SELECT updated_at FROM article_reader_progress WHERE article_id=?",(aid,)).fetchone()
+            if not current or stamp>str(current[0]):c.execute("INSERT OR REPLACE INTO article_reader_progress VALUES(?,?,?,?)",(aid,max(0,min(300000,int(x.get("unit_index",0)))),mode,stamp))
         for x in data.get("sentence_flags",[]):
             if x.get("flag_id") and c.execute("SELECT 1 FROM pack_articles WHERE pack_id=? AND article_id=?",(x.get("pack_id"),x.get("article_id"))).fetchone():c.execute("INSERT OR IGNORE INTO sentence_flags VALUES(?,?,?,?,?,?)",(x["flag_id"],x["pack_id"],x["article_id"],max(0,int(x.get("unit_index",0))),str(x.get("reason") or "难句"),str(x.get("created_at") or now())))
         for x in data.get("pack_schedule",[]):
@@ -772,6 +841,8 @@ class Handler(BaseHTTPRequestHandler):
             if p.startswith("/api/listen-article/"):
                 aid=p.split("/",3)[3]
                 self.sendj(read_article(aid));return
+            if p=="/api/reader-progress":
+                self.sendj(read_article_reader_progress(q.get("article_id",[""])[0]));return
             if p=="/api/packs":
                 with LOCK,local() as c:
                     allp=[dict(x) for x in c.execute("SELECT * FROM study_packs ORDER BY created_at DESC")]
@@ -781,11 +852,11 @@ class Handler(BaseHTTPRequestHandler):
             if p.startswith("/api/vocab-task/") and p.endswith("/contexts"):
                 z=p.strip("/").split("/")
                 if len(z)!=4:raise ValueError("词库语境请求格式错误")
-                self.sendj(vocabulary_task_contexts(z[2],q.get("word",[""])[0]));return
+                self.sendj(vocabulary_task_contexts(z[2],q.get("word",[""])[0],q.get("page",["0"])[0],q.get("limit",["6"])[0]));return
             if p.startswith("/api/vocab-task/"):
                 self.sendj(get_vocabulary_task(p.split("/",3)[3]));return
             if p=="/api/pack-contexts":
-                self.sendj(pack_contexts(q.get("pack_id",[""])[0],q.get("word",[""])[0]));return
+                self.sendj(pack_contexts(q.get("pack_id",[""])[0],q.get("word",[""])[0],q.get("page",["0"])[0],q.get("limit",["6"])[0]));return
             if p=="/api/session":
                 pid=q.get("pack_id",[""])[0];mode=q.get("mode",["joint"])[0]
                 with LOCK,local() as c:r=c.execute("SELECT * FROM study_sessions WHERE pack_id=? AND mode=? AND status IN ('backlog','active') ORDER BY updated_at DESC LIMIT 1",(pid,mode)).fetchone()
@@ -795,7 +866,7 @@ class Handler(BaseHTTPRequestHandler):
             if p.startswith("/api/pack/") and p.endswith("/contexts"):
                 z=p.strip("/").split("/")
                 if len(z)!=4:raise ValueError("语境请求格式错误")
-                self.sendj(pack_contexts(z[2],q.get("word",[""])[0]));return
+                self.sendj(pack_contexts(z[2],q.get("word",[""])[0],q.get("page",["0"])[0],q.get("limit",["6"])[0]));return
             if p.startswith("/api/pack/"):self.sendj(get_pack(p.split("/",3)[3]));return
             if p=="/api/stats":self.sendj(stats());return
             if p=="/api/export":self.sendj(export_data());return
@@ -862,6 +933,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.sendj(save_activity_session(self.jbody()));return
             if p=="/api/listen-article-progress":
                 self.sendj(save_article_listen_progress(self.jbody()));return
+            if p=="/api/reader-progress":
+                self.sendj(save_article_reader_progress(self.jbody()));return
             if p=="/api/spelling-attempt":
                 d=self.jbody();aid=str(d.get("attempt_id") or uuid.uuid4())[:180]
                 with LOCK,local() as c:c.execute("INSERT OR IGNORE INTO spelling_attempts VALUES(?,?,?,?,?,?,?,?,?)",(aid,str(d.get("session_id") or ""),norm(d.get("word") or ""),str(d.get("mode") or "A"),str(d.get("typed") or "")[:160],max(0,int(d.get("error_count",0))),int(bool(d.get("hint_used"))),int(bool(d.get("answer_revealed"))),now()))
@@ -901,6 +974,31 @@ class Handler(BaseHTTPRequestHandler):
         except KeyError as e:self.sendj({"error":str(e)},404)
         except (ValueError,json.JSONDecodeError) as e:self.sendj({"error":str(e)},400)
         except Exception as e:self.sendj({"error":str(e)},500)
+
+_ANDROID_SERVER = None
+_ANDROID_SERVER_THREAD = None
+_ANDROID_SERVER_START_LOCK = threading.Lock()
+
+def start_background_checked():
+    """Start the embedded Android HTTP service without blocking Chaquopy."""
+    global _ANDROID_SERVER, _ANDROID_SERVER_THREAD
+    with _ANDROID_SERVER_START_LOCK:
+        if _ANDROID_SERVER_THREAD is not None and _ANDROID_SERVER_THREAD.is_alive():
+            return ""
+        try:
+            init()
+            AUDIO_MANAGER.recover()
+            server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+            server.daemon_threads = True
+            thread = threading.Thread(target=server.serve_forever, name="english-learning-http", daemon=True)
+            _ANDROID_SERVER = server
+            _ANDROID_SERVER_THREAD = thread
+            thread.start()
+            return ""
+        except Exception as error:
+            _ANDROID_SERVER = None
+            _ANDROID_SERVER_THREAD = None
+            return f"{type(error).__name__}: {error}"
 
 def main():
     init();AUDIO_MANAGER.recover();srv=ThreadingHTTPServer(("127.0.0.1",PORT),Handler)

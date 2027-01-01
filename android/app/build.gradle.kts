@@ -13,8 +13,8 @@ android {
         applicationId = "com.bxyxg.englishthreeinone.seamless"
         minSdk = 26
         targetSdk = 35
-        versionCode = 8
-        versionName = "1.0.7"
+        versionCode = 20
+        versionName = "1.0.19"
         buildConfigField("String", "FISHTTS_API_KEY", "\"$escapedFishKey\"")
         ndk { abiFilters += listOf("arm64-v8a") }
     }
