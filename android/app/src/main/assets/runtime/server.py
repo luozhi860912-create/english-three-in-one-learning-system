@@ -9,6 +9,8 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 from learning_asset_protocol import learning_root, list_packages, load_manifest, package_path, sha256_file
 from offline_audio import OfflineAudioManager
+from article_dictionary import ArticleDictionary
+from wav_validation import is_valid_wave_file
 
 ROOT=Path(__file__).resolve().parent
 CONFIG=json.loads((ROOT/"config.json").read_text(encoding="utf-8"))
@@ -20,6 +22,15 @@ SOURCE=Path(CONFIG.get("word_database","")); MANIFEST=Path(CONFIG.get("fish_mani
 FISH_ROOT=Path(CONFIG.get("fish_source_root",""))
 LEARNING_ROOT=learning_root(CONFIG.get("learning_root"))
 LOCK=threading.RLock(); MLOCK=threading.Lock(); _manifest=None
+
+def article_dictionary_path():
+    configured=str(CONFIG.get("article_dictionary","") or "").strip()
+    candidates=[]
+    if configured:candidates.append(Path(configured))
+    candidates.extend((ROOT/"dictionary"/"offline.db",ROOT.parent/"dictionary"/"offline-v3.db",ROOT/"android"/"app"/"src"/"main"/"assets"/"dictionary"/"offline.db",ROOT.parent/"android"/"app"/"src"/"main"/"assets"/"dictionary"/"offline.db"))
+    return next((path for path in candidates if path.is_file()),candidates[0] if candidates else None)
+
+ARTICLE_DICTIONARY=ArticleDictionary(article_dictionary_path())
 try: SHANGHAI=ZoneInfo("Asia/Shanghai")
 except Exception: SHANGHAI=timezone(timedelta(hours=8))
 TOKENS=re.compile(r"[A-Za-z]+(?:['\u2019][A-Za-z]+)*")
@@ -248,6 +259,16 @@ def dictionary(keys):
     except Exception as e:print("[词典读取提示]",e)
     return out
 
+def article_dictionary_items(raw_words):
+    if not isinstance(raw_words,list):raise ValueError("词形列表格式不正确")
+    keys=list(dict.fromkeys(norm(x) for x in raw_words if norm(x)))
+    if len(keys)>40000:raise ValueError("单篇文章的不同英文词形超过 4 万")
+    glosses=ARTICLE_DICTIONARY.lookup_many(keys);states=states_for(keys);items=[]
+    for key in keys:
+        state=states.get(key,{})
+        items.append({**glosses.get(key,{}),"word_key":key,"word":key,"l_level":int(state.get("l_level",0) or 0),"s_level":int(state.get("s_level",0) or 0),"global_skip":int(state.get("global_skip",0) or 0)})
+    return {"items":items}
+
 def catalogs(q=""):
     s=ro()
     try:
@@ -302,7 +323,7 @@ def create_pack(ids,title):
                 surface=m.group(0);k=norm(surface);counts[k]+=1;first.setdefault(k,(surface,a["id"],en,u["zh"]))
                 start=len(en[:m.start()].encode("utf-16-le"))//2
                 occurrence_rows.append(("",k,a["id"],ui,ordinal,start,start+len(surface.encode("utf-16-le"))//2,surface))
-    lex=dictionary(list(counts)); pid=uuid.uuid4().hex; title=title.strip() or "文章学习包 "+datetime.now().strftime("%Y-%m-%d %H:%M")
+    lex=ARTICLE_DICTIONARY.lookup_many(list(counts)); pid=uuid.uuid4().hex; title=title.strip() or "文章学习包 "+datetime.now().strftime("%Y-%m-%d %H:%M")
     with LOCK,local() as c:
         c.execute("INSERT INTO study_packs VALUES(?,?,?,?,?,?)",(pid,title,now(),len(arts),sum(counts.values()),len(counts)))
         for a in arts:c.execute("INSERT INTO pack_articles VALUES(?,?,?,?,?,?)",(pid,a["id"],a["title"],a["category"],a["path"],json.dumps(a["units"],ensure_ascii=False)))
@@ -310,7 +331,7 @@ def create_pack(ids,title):
         batch=[]
         for k,n in counts.items():
             surface,aid,en,zh=first[k]; d=lex.get(k,{})
-            batch.append((pid,k,surface,d.get("meaning",""),d.get("ipa",""),d.get("example_en",""),d.get("example_zh",""),n,aid,en,zh))
+            batch.append((pid,k,surface,d.get("meaning",""),"","","",n,aid,en,zh))
         c.executemany("INSERT INTO pack_words VALUES(?,?,?,?,?,?,?,?,?,?,?)",batch)
     return get_pack(pid)
 
@@ -343,7 +364,7 @@ def import_learning_asset(content_id):
             surface=m.group(0);key=norm(surface);counts[key]+=1;first.setdefault(key,(surface,article_id,en,u["zh"]))
             start=len(en[:m.start()].encode("utf-16-le"))//2
             occurrence_rows.append((key,article_id,ui,ordinal,start,start+len(surface.encode("utf-16-le"))//2,surface))
-    lex=dictionary(list(counts));pid=uuid.uuid4().hex
+    lex=ARTICLE_DICTIONARY.lookup_many(list(counts));pid=uuid.uuid4().hex
     title=str(meta.get("title") or content_id).strip()
     category=str(meta.get("category") or "导入素材")
     with LOCK,local() as c:
@@ -353,7 +374,7 @@ def import_learning_asset(content_id):
         batch=[]
         for key,count in counts.items():
             surface,aid,en,zh=first[key];entry=lex.get(key,{})
-            batch.append((pid,key,surface,entry.get("meaning",""),entry.get("ipa",""),entry.get("example_en",""),entry.get("example_zh",""),count,aid,en,zh))
+            batch.append((pid,key,surface,entry.get("meaning",""),"","","",count,aid,en,zh))
         c.executemany("INSERT INTO pack_words VALUES(?,?,?,?,?,?,?,?,?,?,?)",batch)
     return {"already_imported":False,"pack":get_pack(pid)}
 
@@ -411,6 +432,16 @@ def get_pack(pid):
             arts.append({"id":r["article_id"],"title":r["title"],"category":r["category"],"path":r["source_path"],"units":json.loads(r["units_json"]),"playback":dict(pos) if pos else None})
         ws=[dict(r) for r in c.execute("SELECT w.*,COUNT(DISTINCT o.article_id) article_count,COUNT(DISTINCT o.article_id||':'||o.unit_index) unit_count,(SELECT a.rowid*100000000+oo.unit_index*100000+oo.ordinal FROM word_occurrences oo JOIN pack_articles a ON a.pack_id=oo.pack_id AND a.article_id=oo.article_id WHERE oo.pack_id=w.pack_id AND oo.word_key=w.word_key ORDER BY a.rowid,oo.unit_index,oo.ordinal LIMIT 1) first_position FROM pack_words w LEFT JOIN word_occurrences o ON o.pack_id=w.pack_id AND o.word_key=w.word_key WHERE w.pack_id=? GROUP BY w.pack_id,w.word_key ORDER BY w.occurrences DESC,w.word_key",(pid,))]
         schedules=[dict(r) for r in c.execute("SELECT role,study_date,updated_at FROM pack_schedule WHERE pack_id=?",(pid,))]
+    article_glosses=ARTICLE_DICTIONARY.lookup_many([x["word_key"] for x in ws])
+    for w in ws:
+        entry=article_glosses.get(w["word_key"],{})
+        w["meaning"]=entry.get("meaning","") if entry.get("found") else ""
+        w["pos"]=entry.get("pos","")
+        w["translation"]=entry.get("translation","")
+        w["definition"]=entry.get("definition","")
+        w["learner_definition"]=entry.get("learner_definition","")
+        w["form_lemmas"]=entry.get("form_lemmas",[])
+        w["dictionary_found"]=bool(entry.get("found"))
     st=states_for([x["word_key"] for x in ws]); buckets={"毕业":0,"听力待练":0,"拼写待练":0,"双项待练":0,"未测":0}
     for w in ws:
         a=st.get(w["word_key"],{}); w["l_level"]=a.get("l_level",0);w["s_level"]=a.get("s_level",0);w["global_skip"]=a.get("global_skip",0)
@@ -446,7 +477,8 @@ def pack_contexts(pid,word,page=0,limit=6):
             seen_units.add(unit)
         u=json.loads(x["units_json"])[x["unit_index"]]
         out.append({"article_id":x["article_id"],"title":x["title"],"unit_index":x["unit_index"],"unit_number":u.get("number",str(x["unit_index"]+1)),"occurrence":x["ordinal"]+1,"start":x["start_utf16"],"end":x["end_utf16"],"surface":x["surface"],"en":u.get("en",""),"zh":u.get("zh","")})
-    return {"word":r["surface"],"meaning":r["meaning"],"contexts":out,"page":page,"limit":limit,"total_units":None,"has_more":has_more}
+    entry=ARTICLE_DICTIONARY.lookup_many([k]).get(k,{})
+    return {"word":r["surface"],"meaning":entry.get("meaning","") if entry.get("found") else "","translation":entry.get("translation",""),"definition":entry.get("definition",""),"learner_definition":entry.get("learner_definition",""),"contexts":out,"page":page,"limit":limit,"total_units":None,"has_more":has_more}
 
 def schedule_pack(pid,role):
     if role not in ("today","tomorrow"):raise ValueError("学习日期类型不正确")
@@ -585,12 +617,7 @@ def stats():
     return {"tracked_words":r["n"] or 0,"l1":r["l1"] or 0,"s1":r["s1"] or 0,"global_skip":r["skip"] or 0,"events_today":ev,"packs":packs}
 
 def _valid_cached_tts(path):
-    try:
-        if path.stat().st_size < 44: return False
-        with path.open("rb") as stream: header=stream.read(12)
-        return len(header)==12 and header[:4]==b"RIFF" and header[8:12]==b"WAVE"
-    except OSError:
-        return False
+    return is_valid_wave_file(path)
 
 def _prune_tts_cache():
     try:
@@ -855,6 +882,10 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception as e:nc=ne=0;ok=False;err=str(e)
                 self.sendj({"ok":True,"app":"英语三合一学习系统","port":PORT,"word_source_ready":ok,"catalogs":nc,"entries":ne,"word_source_error":err,"fish_manifest_ready":bool(manifest()),"fish_articles":len(manifest()),"fish_source_ready":FISH_ROOT.is_dir(),"stats":stats()});return
             if p=="/api/catalogs":self.sendj(catalogs(q.get("q",[""])[0]));return
+            if p=="/api/dictionary/status":self.sendj(ARTICLE_DICTIONARY.status());return
+            if p=="/api/dictionary/lookup":
+                word=q.get("word",q.get("q",[""]))[0];context=q.get("context",[""])[0]
+                self.sendj(ARTICLE_DICTIONARY.lookup(word,context));return
             if p=="/api/words":self.sendj(words({k:v[0] for k,v in q.items()}));return
             if p=="/api/word":
                 k=norm(q.get("q",[""])[0]);self.sendj({"word_key":k,**dictionary([k]).get(k,{}),**states_for([k]).get(k,{})});return
@@ -964,15 +995,9 @@ class Handler(BaseHTTPRequestHandler):
             if p.startswith("/api/offline-audio/job/") and p.endswith("/retry"):
                 self.sendj(AUDIO_MANAGER.retry(p.strip("/").split("/")[-2]));return
             if p=="/api/word-lookup":
-                raw=self.jbody().get("words",[])
-                if not isinstance(raw,list):raise ValueError("词形列表格式不正确")
-                keys=list(dict.fromkeys(norm(x) for x in raw if norm(x)))
-                if len(keys)>40000:raise ValueError("单篇文章的不同英文词形超过 4 万")
-                glosses=dictionary(keys);states=states_for(keys);items=[]
-                for key in keys:
-                    state=states.get(key,{})
-                    items.append({"word_key":key,"word":key,**glosses.get(key,{}),"l_level":int(state.get("l_level",0) or 0),"s_level":int(state.get("s_level",0) or 0),"global_skip":int(state.get("global_skip",0) or 0)})
-                self.sendj({"items":items});return
+                self.sendj(article_dictionary_items(self.jbody().get("words",[])));return
+            if p=="/api/dictionary/batch":
+                self.sendj(article_dictionary_items(self.jbody().get("words",[])));return
             if p=="/api/rate":
                 d=self.jbody();self.sendj(rate(d.get("word",""),d.get("dimension","L"),int(d.get("level",0)),d.get("source","manual"),d.get("note",""),d.get("request_id","")));return
             if p=="/api/rate-pair":

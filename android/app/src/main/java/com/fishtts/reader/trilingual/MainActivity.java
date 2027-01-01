@@ -367,15 +367,19 @@ public final class MainActivity extends Activity {
                 copyDictionaryDatabase(source);
             }
             copyAsset("runtime/server.py", new File(runtime, "server.py"), 0L, true);
+            copyAsset("runtime/article_dictionary.py", new File(runtime, "article_dictionary.py"), 0L, true);
+            copyAsset("runtime/wav_validation.py", new File(runtime, "wav_validation.py"), 0L, true);
             copyAsset("runtime/learning_asset_protocol.py", new File(runtime, "learning_asset_protocol.py"), 0L, true);
             copyAsset("runtime/offline_audio.py", new File(runtime, "offline_audio.py"), 0L, true);
             copyAsset("runtime/web/index.html", new File(runtimeWeb, "index.html"), 0L, true);
             copyAsset("runtime/web/app.js", new File(runtimeWeb, "app.js"), 0L, true);
             copyAsset("runtime/web/styles.css", new File(runtimeWeb, "styles.css"), 0L, true);
             copyAsset("bundled_output_manifest.json", new File(runtime, "bundled_output_manifest.json"), 0L, true);
+            openOfflineDictionary();
             JSONObject config = new JSONObject();
             config.put("port", 8790);
             config.put("word_database", source.getAbsolutePath());
+            config.put("article_dictionary", new File(new File(getFilesDir(), "dictionary"), "offline-v3.db").getAbsolutePath());
             config.put("fish_manifest", new File(runtime, "bundled_output_manifest.json").getAbsolutePath());
             config.put("fish_source_root", booksDir.getAbsolutePath());
             config.put("learning_root", new File(getFilesDir(), "learning-assets").getAbsolutePath());
