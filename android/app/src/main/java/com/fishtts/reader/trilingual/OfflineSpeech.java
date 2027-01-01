@@ -227,7 +227,9 @@ final class OfflineSpeech {
             englishWords = loaded;
         }
         text = EnglishSpeechText.prepare(text, englishWords);
-        List<String> chunks = splitEnglishChunks(text, 14);
+        // Preserve longer natural phrases so the voice does not restart every
+        // few words. Sentence and clause punctuation still ends a chunk early.
+        List<String> chunks = splitEnglishChunks(text, 22);
         if (chunks.isEmpty()) throw new IOException("EMPTY_AUDIO: 英文配音没有可合成的词");
         List<GeneratedAudio> parts = new ArrayList<>(chunks.size());
         int sampleRate = 0;
@@ -267,8 +269,8 @@ final class OfflineSpeech {
             parts.add(audio);
             sampleCount += Math.max(1, Math.round((double) audio.getSamples().length * sampleRate / audio.getSampleRate()));
         }
-        int gapSamples = Math.max(1, sampleRate / 16); // 62.5 ms phrase boundary
-        int edgeSamples = Math.max(1, sampleRate / 8); // Protect the first and final phonemes on playback devices.
+        int gapSamples = Math.max(1, sampleRate / 25); // 40 ms phrase boundary
+        int edgeSamples = Math.max(1, sampleRate / 12); // Keep a short guard around the first and final phonemes.
         sampleCount += (long) gapSamples * Math.max(0, parts.size() - 1) + 2L * edgeSamples;
         if (sampleCount > Integer.MAX_VALUE) throw new IOException("INVALID_AUDIO: 英文配音长度超出安全范围");
         float[] joined = new float[(int) sampleCount];

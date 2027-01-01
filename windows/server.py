@@ -1,5 +1,5 @@
 from __future__ import annotations
-import base64, hashlib, json, re, shutil, sqlite3, subprocess, tempfile, threading, unicodedata, uuid, zipfile
+import base64, hashlib, json, os, re, shutil, sqlite3, subprocess, tempfile, threading, unicodedata, uuid, zipfile
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -14,6 +14,7 @@ ROOT=Path(__file__).resolve().parent
 CONFIG=json.loads((ROOT/"config.json").read_text(encoding="utf-8"))
 DATA=ROOT/"data"; WEB=ROOT/"web"; DATA.mkdir(exist_ok=True)
 DB=DATA/"learning.sqlite3"; PORT=int(CONFIG.get("port",8790))
+TTS_CACHE=DATA/"tts_cache"; TTS_CACHE_LIMIT=512*1024*1024; TTS_CACHE_LOCK=threading.RLock()
 SOURCE=Path(CONFIG.get("word_database","")); MANIFEST=Path(CONFIG.get("fish_manifest",""))
 FISH_ROOT=Path(CONFIG.get("fish_source_root",""))
 LEARNING_ROOT=learning_root(CONFIG.get("learning_root"))
@@ -582,7 +583,43 @@ def stats():
         packs=c.execute("SELECT COUNT(*) FROM study_packs").fetchone()[0]
     return {"tracked_words":r["n"] or 0,"l1":r["l1"] or 0,"s1":r["s1"] or 0,"global_skip":r["skip"] or 0,"events_today":ev,"packs":packs}
 
-def synthesize_windows_speech(text,lang,rate):
+def _valid_cached_tts(path):
+    try:
+        if path.stat().st_size < 44: return False
+        with path.open("rb") as stream: header=stream.read(12)
+        return len(header)==12 and header[:4]==b"RIFF" and header[8:12]==b"WAVE"
+    except OSError:
+        return False
+
+def _prune_tts_cache():
+    try:
+        files=[path for path in TTS_CACHE.glob("[0-9a-f]"*64+".wav") if path.is_file()]
+        total=sum(path.stat().st_size for path in files)
+        if total<=TTS_CACHE_LIMIT:return
+        for path in sorted(files,key=lambda item:item.stat().st_mtime):
+            try: size=path.stat().st_size;path.unlink();total-=size
+            except OSError: pass
+            if total<=TTS_CACHE_LIMIT*3//4:break
+    except OSError:
+        pass
+
+def _run_windows_speech(text,lang,rate,exe,script):
+    with tempfile.NamedTemporaryFile(prefix="tri_tts_",suffix=".wav",delete=False) as f:output=Path(f.name)
+    try:output.unlink()
+    except OSError:pass
+    try:
+        payload=base64.b64encode(json.dumps({"text":text},ensure_ascii=False).encode("utf-8")).decode("ascii")
+        proc=subprocess.run([exe,"-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-File",str(script),lang,str(rate),str(output)],input=payload,text=True,encoding="utf-8",errors="replace",capture_output=True,timeout=35,cwd=str(ROOT))
+        if proc.returncode:raise RuntimeError((proc.stderr or proc.stdout or "Windows 系统语音生成失败").strip()[-1200:])
+        audio=output.read_bytes()
+        if len(audio)<44 or not audio.startswith(b"RIFF") or audio[8:12]!=b"WAVE":raise RuntimeError("Windows 系统语音没有生成有效音频")
+        return audio
+    except subprocess.TimeoutExpired as e:raise RuntimeError("Windows 系统语音生成超时，请重试") from e
+    finally:
+        try:output.unlink(missing_ok=True)
+        except OSError:pass
+
+def synthesize_windows_speech(text,lang,rate,use_cache=True):
     exe=shutil.which("powershell.exe") or shutil.which("powershell")
     script=ROOT/"windows_tts.ps1"
     if not exe or not script.is_file():raise RuntimeError("本机 Windows 语音备用服务不可用")
@@ -590,20 +627,34 @@ def synthesize_windows_speech(text,lang,rate):
     if lang not in ("en","zh") or not text or len(text)>1200:raise ValueError("语音内容或语言参数不正确")
     try:rate=max(.55,min(1.35,float(rate)))
     except Exception:rate=1.0
-    with tempfile.NamedTemporaryFile(prefix="tri_tts_",suffix=".wav",delete=False) as f:output=Path(f.name)
-    try:
-        payload=base64.b64encode(json.dumps({"text":text},ensure_ascii=False).encode("utf-8")).decode("ascii")
-        proc=subprocess.run([exe,"-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-File",str(script),lang,str(rate),str(output)],input=payload,text=True,encoding="utf-8",errors="replace",capture_output=True,timeout=35,cwd=str(ROOT))
-        if proc.returncode:raise RuntimeError((proc.stderr or proc.stdout or "Windows 系统语音生成失败").strip()[-1200:])
-        audio=output.read_bytes()
-        if len(audio)<44 or not audio.startswith(b"RIFF"):raise RuntimeError("Windows 系统语音没有生成有效音频")
-        return audio
-    except subprocess.TimeoutExpired as e:raise RuntimeError("Windows 系统语音生成超时，请重试") from e
-    finally:
-        try:output.unlink(missing_ok=True)
-        except OSError:pass
+    if not use_cache:return _run_windows_speech(text,lang,rate,exe,script)
+    normalized_text=" ".join(unicodedata.normalize("NFKC",text).split())
+    cache_key=hashlib.sha256(json.dumps({"text":normalized_text,"lang":lang,"rate":round(rate,3),"voice_profile":"windows-installed-system-voice-v1"},ensure_ascii=False,sort_keys=True,separators=(",",":")).encode("utf-8")).hexdigest()
+    TTS_CACHE.mkdir(parents=True,exist_ok=True)
+    cached=TTS_CACHE/f"{cache_key}.wav"
+    with TTS_CACHE_LOCK:
+        if _valid_cached_tts(cached):
+            try:os.utime(cached,None)
+            except OSError:pass
+            return cached.read_bytes()
+        if cached.exists():
+            try:cached.unlink()
+            except OSError:pass
+    audio=_run_windows_speech(text,lang,rate,exe,script)
+    with TTS_CACHE_LOCK:
+        # Write through a sibling temporary file so readers never see partial WAV data.
+        with tempfile.NamedTemporaryFile(prefix=f"tri_tts_{cache_key[:12]}_",suffix=".wav",dir=TTS_CACHE,delete=False) as f:
+            cache_temp=Path(f.name)
+            f.write(audio)
+        try:
+            os.replace(cache_temp,cached)
+            _prune_tts_cache()
+        finally:
+            try:cache_temp.unlink(missing_ok=True)
+            except OSError:pass
+    return audio
 
-AUDIO_MANAGER=OfflineAudioManager(DATA/"offline_audio",synthesize_windows_speech)
+AUDIO_MANAGER=OfflineAudioManager(DATA/"offline_audio",lambda text,lang,rate:synthesize_windows_speech(text,lang,rate,use_cache=False))
 
 def build_offline_audio_items(payload):
     if not isinstance(payload,dict):raise ValueError("离线音频请求格式不正确")
