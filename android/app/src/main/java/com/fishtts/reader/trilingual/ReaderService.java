@@ -68,7 +68,7 @@ public final class ReaderService extends Service {
     private static final String FISH_MODEL="s2.1-pro-free";
     private static final String VOICE_REFERENCE="5052ca88eb5149a7a120846a13c8172a";
     private static final String SYNTHESIS_PROFILE="spoken-neutral-v2";
-    private static final String NARRATION_PROFILE="mixed-narration-v10";
+    private static final String NARRATION_PROFILE="mixed-narration-v11";
     private static final long IDLE_SHUTDOWN_DELAY_MS=90000L;
     private static final Pattern ENGLISH_NUMBER=Pattern.compile("(?<![\\p{L}\\p{M}0-9])([0-9]+(?:,[0-9]{3})*(?:\\.[0-9]+)?)(st|nd|rd|th)?",Pattern.CASE_INSENSITIVE);
     private static final String[] ENGLISH_ONES={"zero","one","two","three","four","five","six","seven","eight","nine","ten","eleven","twelve","thirteen","fourteen","fifteen","sixteen","seventeen","eighteen","nineteen"};

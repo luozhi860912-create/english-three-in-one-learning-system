@@ -32,7 +32,7 @@ import java.util.regex.Pattern;
 final class OfflineSpeech {
     private static final String TAG = "FishTTSOfflineSpeech";
     private static final Pattern WORD_TOKEN = Pattern.compile("\\S+");
-    private static final Pattern ABBREVIATION = Pattern.compile("(?i)(?:mr|mrs|ms|dr|prof|sr|jr|st|vs|etc|e\\.g|i\\.e|[a-z])\\.");
+    private static final Pattern ABBREVIATION = Pattern.compile("(?i)(?:mr|mrs|ms|dr|prof|sr|jr|st|vs|etc|e\\.g|i\\.e|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec|[a-z])\\.");
     static final String PROFILE = BuildConfig.ENGLISH_TTS_ENGINE + "-zh-baker-v1";
     private final Context context;
     private final Object lock = new Object();
@@ -305,16 +305,16 @@ final class OfflineSpeech {
             boolean sentenceEnd = bareToken.matches(".*[.!?…]$") && !ABBREVIATION.matcher(bareToken).matches() && !bareToken.matches("(?i)(?:[a-z]\\.){2,}");
             boolean phraseEnd = words >= 7 && bareToken.matches(".*[,;:]$");
             if (words >= maxWords || sentenceEnd || phraseEnd) {
-                addEnglishChunk(chunks, chunk.toString());
+                addEnglishChunk(chunks, chunk.toString(), false);
                 chunk.setLength(0);
                 words = 0;
             }
         }
-        if (chunk.length() > 0) addEnglishChunk(chunks, chunk.toString());
+        if (chunk.length() > 0) addEnglishChunk(chunks, chunk.toString(), true);
         return chunks;
     }
 
-    private void addEnglishChunk(List<String> chunks, String value) {
+    private void addEnglishChunk(List<String> chunks, String value, boolean finalChunk) {
         int start = 0;
         while (start < value.length()) {
             int cp = value.codePointAt(start);
@@ -323,7 +323,7 @@ final class OfflineSpeech {
         }
         if (start >= value.length()) return;
         String chunk = value.substring(start).trim();
-        if (!chunk.matches("(?s).*[.!?…][\\\"'”’)]*$")) chunk += ".";
+        if (finalChunk && !chunk.matches("(?s).*[.!?…][\\\"'”’)]*$")) chunk += ".";
         chunks.add(chunk);
     }
 

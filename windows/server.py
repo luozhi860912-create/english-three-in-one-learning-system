@@ -15,6 +15,7 @@ CONFIG=json.loads((ROOT/"config.json").read_text(encoding="utf-8"))
 DATA=ROOT/"data"; WEB=ROOT/"web"; DATA.mkdir(exist_ok=True)
 DB=DATA/"learning.sqlite3"; PORT=int(CONFIG.get("port",8790))
 TTS_CACHE=DATA/"tts_cache"; TTS_CACHE_LIMIT=512*1024*1024; TTS_CACHE_LOCK=threading.RLock()
+TTS_VOICE_PROFILE="windows-sapi-zira-huihui-v1"
 SOURCE=Path(CONFIG.get("word_database","")); MANIFEST=Path(CONFIG.get("fish_manifest",""))
 FISH_ROOT=Path(CONFIG.get("fish_source_root",""))
 LEARNING_ROOT=learning_root(CONFIG.get("learning_root"))
@@ -629,7 +630,7 @@ def synthesize_windows_speech(text,lang,rate,use_cache=True):
     except Exception:rate=1.0
     if not use_cache:return _run_windows_speech(text,lang,rate,exe,script)
     normalized_text=" ".join(unicodedata.normalize("NFKC",text).split())
-    cache_key=hashlib.sha256(json.dumps({"text":normalized_text,"lang":lang,"rate":round(rate,3),"voice_profile":"windows-installed-system-voice-v1"},ensure_ascii=False,sort_keys=True,separators=(",",":")).encode("utf-8")).hexdigest()
+    cache_key=hashlib.sha256(json.dumps({"text":normalized_text,"lang":lang,"rate":round(rate,3),"voice_profile":TTS_VOICE_PROFILE,"voice_script_sha256":hashlib.sha256(script.read_bytes()).hexdigest()},ensure_ascii=False,sort_keys=True,separators=(",",":")).encode("utf-8")).hexdigest()
     TTS_CACHE.mkdir(parents=True,exist_ok=True)
     cached=TTS_CACHE/f"{cache_key}.wav"
     with TTS_CACHE_LOCK:
